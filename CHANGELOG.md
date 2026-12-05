@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- New: for Rust callers, `fastwarp_reg::dense_field`. `invert_field` inverts a displacement field
+  until the largest residual is below a tolerance in millimetres (default 0.01 mm, at most 200
+  iterations), then gives the voxels still above it one Newton step, and reports the mean and
+  largest residual, the voxels left above 0.1 mm and a residual map; `jacobian_determinant` and
+  `jacobian_stats` measure `det(I + ∇u)` on the CPU, optionally inside a mask, with the folded and
+  strongly compressed voxels and their volumes. `TransformChain::prepend` and
+  `fastwarp_reg::transform::write_transform_file` (by file extension) are new.
+  `field_ops::invert_displacement_field` keeps its behaviour.
+
+- Changed: for Rust callers, `compose_field` moved from `fastwarp_cli::post` to
+  `fastwarp_reg::dense_field`. The command line and `fastwarp.compose_field` are unchanged.
+
 - New: for Rust callers, `fastwarp_reg::landmark` fits displacement fields to landmark pairs as
   WarpDrive does for manual refinement of a normalization: Gaussian radial basis functions with a
   radius per landmark and the analytic regulariser of Shusharina and Sharp (2012), fitted in
