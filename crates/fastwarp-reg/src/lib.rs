@@ -26,6 +26,9 @@
 //!   metric engine (CPU reference here, GPU in `fastwarp-gpu`).
 //!
 //! * `jlf`: joint label fusion as `antsJointFusion` computes it, on the CPU.
+//!
+//! * `landmark`: landmark displacement fields (Gaussian radial basis functions with a radius per
+//!   landmark and an analytic regulariser) as WarpDrive fits them, on the CPU.
 
 pub mod apply;
 pub mod backend;
@@ -39,6 +42,7 @@ pub mod grid;
 pub mod init;
 pub mod interp;
 pub mod jlf;
+pub mod landmark;
 pub mod linalg;
 pub mod linear;
 pub mod mask;

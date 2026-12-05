@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- New: for Rust callers, `fastwarp_reg::landmark` fits displacement fields to landmark pairs as
+  WarpDrive does for manual refinement of a normalization: Gaussian radial basis functions with a
+  radius per landmark and the analytic regulariser of Shusharina and Sharp (2012), fitted in
+  `f64` by Cholesky or by a pseudo-inverse with WarpDrive's singular-value cutoff, with a report of
+  the solver path, rank, dropped singular values and condition number. `LandmarkField` evaluates
+  the field at points or on a grid, with WarpDrive's cutoff at four radii and in parallel;
+  `interaction_grid` gives the grid WarpDrive edits. In a local measurement on one 8-thread
+  laptop CPU, 500 landmarks fit and fill a 2 mm template grid in 0.07 to 0.24 s. No Python or command-line interface yet.
+
 - New: moving-image masks in the rigid and affine stages. A rigid or affine stage that gets a
   moving mask counts a sample only when its transform maps the sample inside the mask, as
   `antsRegistration --masks [fixed,moving]` does. `fastwarp ants-registration -x [fixed,moving]` and

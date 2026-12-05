@@ -1,9 +1,11 @@
 # API reference
 
-Everything below except the sections [ANTsPy compatibility](#antspy-compatibility) and
-[Rust: GPU buffers](#rust-gpu-buffers) is imported from the package itself, `import fastwarp`,
-and listed in `fastwarp.__all__`; the first of those is the module `fastwarp.ants`, the second
-the Rust crate `fastwarp-gpu`. Modules whose names start with an underscore are private.
+Everything below except the sections [ANTsPy compatibility](#antspy-compatibility),
+[Rust: GPU buffers](#rust-gpu-buffers) and
+[Rust: landmark displacement fields](#rust-landmark-displacement-fields) is imported from the
+package itself, `import fastwarp`, and listed in `fastwarp.__all__`; the first of those is the
+module `fastwarp.ants`, the other two are in the Rust crates `fastwarp-gpu` and `fastwarp-reg`.
+Modules whose names start with an underscore are private.
 
 An *image* is an `ANTsImage` or a tuple `(array, spacing, origin, direction)` (see
 [Images](guide/images.md)); a *reference grid* is an `ANTsImage` or a tuple
@@ -270,3 +272,84 @@ backend.context().queue.submit(Some(encoder.finish()));
 
 The test `crates/fastwarp-gpu/tests/buffer_access.rs` runs this kernel, wraps buffers and checks
 the refusals.
+
+## Rust: landmark displacement fields
+
+The module `fastwarp_reg::landmark` fits a smooth displacement field to landmark pairs and
+evaluates it, as WarpDrive (Oxenford et al. 2024) does for manual refinement of a normalization.
+Each landmark has a target `t`, a source `s` and a radius `ρ` in millimetres; the field
+`u(x) = Σ c_l exp(−(‖x − t_l‖ / ρ_l)²)` asks that `u(t) ≈ s − t`. The stiffness `λ ≥ 0` weighs
+the analytic regulariser of Shusharina and Sharp (2012), the integral of the product of the
+Laplacians of two Gaussian kernels. There is no Python or command-line interface yet.
+
+```rust
+use fastwarp_reg::landmark::{interaction_grid, FitOptions, Landmark, LandmarkField};
+
+let landmarks = [Landmark { target: [10.0, -12.0, 4.0], source: [11.5, -12.0, 4.0], radius: 15.0 }];
+let (field, report) = LandmarkField::fit(&landmarks, &FitOptions::new(0.1))?;
+let u = field.evaluate([12.0, -12.0, 4.0]);
+let grid = interaction_grid(&template_grid, 2.0)?;
+let values = field.evaluate_grid(&grid)?;
+```
+
+### Fit
+
+- The coefficients solve `(GᵀG + λR) c = Gᵀ d` per axis, with `d = s − t` and
+  `G_kj = exp(−(‖t_k − t_j‖ / ρ_k)²)`. `G` uses the radius of the row landmark `k`, while the field
+  uses the radius of each kernel's own centre, as WarpDrive does: with unequal radii and `λ = 0`
+  the field does not pass exactly through the landmarks. With equal radii and `λ = 0` it does.
+- `R_ii = 15κ` and `R_ij = κ exp(−q/2) (q² − 10q + 15)` with `q = ‖t_i − t_j‖² / (ρ_i ρ_j)`,
+  `κ = (π/2)^{3/2} / r̄` and `r̄` the mean radius.
+- Everything is computed in `f64` (WarpDrive builds the system in `float32` and only solves it in
+  `f64`, so its results differ by `float32` rounding).
+- `Solver::Auto` (the default) uses a Cholesky factorisation when the matrix is positive definite,
+  its condition number is below `1e5` and its smallest singular value is at least `1e3` times the
+  cutoff. For this test the largest singular value is bounded from above by the largest absolute
+  row sum and the smallest comes from an inverse iteration that must converge. Otherwise, and always with `Solver::PseudoInverse`, a
+  pseudo-inverse that zeroes every singular value at or below the absolute cutoff
+  `singular_value_cutoff` (default `1e-6`, the tolerance WarpDrive gives its SVD). Duplicate or
+  nearly duplicate landmarks, common along a smudge path, therefore give a finite least-squares
+  field; two landmarks at one target with different sources give the mean of their displacements.
+- `SolverReport` gives the path, why Cholesky was not used, the rank, the dropped singular values,
+  the largest and smallest singular value and the condition number (estimates on the Cholesky
+  path, computed on the pseudo-inverse path).
+- A fit takes `O(M³)` time and about `40 M²` bytes (10 MB for 500 landmarks, 1 GB for 5000);
+  there is no limit on `M`.
+- No landmarks give the zero field. A radius that is not positive, a position that is not finite,
+  or a negative stiffness is refused.
+
+### Evaluation
+
+- A landmark adds nothing farther than `4ρ` from its target. The term it drops there is below
+  `exp(−16) ≈ 1.13e-7` times its coefficient, under `float32` resolution;
+  `LandmarkField::cutoff_error_bound` gives the bound for the whole field and
+  `LandmarkField::evaluate_exact` the sum without the cutoff.
+- `evaluate_grid` visits only the voxels within each landmark's reach, slice by slice in parallel.
+  Along each row of the grid the kernel follows a multiplicative recurrence, so a voxel costs two
+  multiplications instead of an exponential, for any grid direction. It agrees with the point
+  evaluation to rounding (within 1e-12 mm in the tests), except that a voxel within rounding
+  distance of a cutoff sphere may keep or drop that landmark's term (at most `exp(−16)` times its
+  coefficient).
+- `evaluate` and `evaluate_points` (parallel, with landmarks binned in space) give the same values
+  at a point.
+- `interaction_grid(field_grid, spacing)` is the grid WarpDrive shows and edits: the origin and
+  direction of `field_grid`, an isotropic `spacing`, and `int(n · h / spacing)` voxels per axis.
+- Positions are in one physical frame (LPS millimetres, as `Grid`). The field does not change
+  under a translation, a rotation or a reflection of all positions, other than moving with them.
+
+### Tests and speed
+
+`crates/fastwarp-reg/tests/landmark.rs` and the unit tests of the module check the closed form of
+one landmark, the design and regulariser matrices against hand-computed values, exact
+interpolation with equal radii, the row-radius system with unequal radii, independence of the
+landmark order, translations, rotations and reflections, the limits of the stiffness, the cutoff
+bound, grid against point evaluation on straight, oblique, sheared and one-voxel-thick grids and
+with landmarks outside the grid, duplicates, the
+fallback from Cholesky to the pseudo-inverse and the agreement of the two. These are analytic and
+synthetic cases; comparisons with WarpDrive's own output (run in 3D Slicer) are to follow.
+
+The ignored test `refit_and_interaction_grid_meet_the_time_budget`
+(`cargo test --release -p fastwarp-reg --test landmark -- --ignored --nocapture`) fits 500
+landmarks and evaluates them on a 2 mm grid of a 1 mm MNI template (98 × 116 × 94 voxels), and
+fails above 0.5 s. On one 8-thread laptop CPU this took 0.07 to 0.24 s with radii of 15 mm, 50 mm
+and a mix of 5 to 50 mm, and with an oblique grid.
