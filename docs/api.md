@@ -1,10 +1,12 @@
 # API reference
 
 Everything below except the sections [ANTsPy compatibility](#antspy-compatibility),
-[Rust: GPU buffers](#rust-gpu-buffers) and
-[Rust: landmark displacement fields](#rust-landmark-displacement-fields) is imported from the
-package itself, `import fastwarp`, and listed in `fastwarp.__all__`; the first of those is the
-module `fastwarp.ants`, the other two are in the Rust crates `fastwarp-gpu` and `fastwarp-reg`.
+[Rust: GPU buffers](#rust-gpu-buffers),
+[Rust: landmark displacement fields](#rust-landmark-displacement-fields) and
+[Rust: dense fields, inversion and Jacobian](#rust-dense-fields-inversion-and-jacobian) is
+imported from the package itself, `import fastwarp`, and listed in `fastwarp.__all__`; the first
+of those is the module `fastwarp.ants`, the others are in the Rust crates `fastwarp-gpu` and
+`fastwarp-reg`.
 Modules whose names start with an underscore are private.
 
 An *image* is an `ANTsImage` or a tuple `(array, spacing, origin, direction)` (see
@@ -353,3 +355,51 @@ The ignored test `refit_and_interaction_grid_meet_the_time_budget`
 landmarks and evaluates them on a 2 mm grid of a 1 mm MNI template (98 × 116 × 94 voxels), and
 fails above 0.5 s. On one 8-thread laptop CPU this took 0.07 to 0.24 s with radii of 15 mm, 50 mm
 and a mix of 5 to 50 mm, and with an oblique grid.
+
+## Rust: dense fields, inversion and Jacobian
+
+The module `fastwarp_reg::dense_field` turns a transform chain into one displacement field,
+inverts a displacement field with a report of how well it did, and measures where a field folds
+the image. Everything runs on the CPU in `f64` (`VectorField`), except `compose_field`, which
+returns the `float32` field that {func}`fastwarp.compose_field` writes. There is no Python or
+command-line interface for the inversion and the Jacobian yet.
+
+```rust
+use fastwarp_reg::dense_field::{compose_field, invert_field, jacobian_stats, InversionOptions};
+use fastwarp_reg::field_ops::VectorField;
+use fastwarp_reg::transform::{write_transform_file, TransformElem};
+
+let forward = VectorField::from_displacement_field(&compose_field(&chain, &grid)?);
+let (inverse, report) = invert_field(&forward, None, &InversionOptions::default())?;
+let stats = jacobian_stats(&forward, Some(&brain_mask))?;
+chain.push(TransformElem::DisplacementField(inverse.to_displacement_field()?));
+write_transform_file(Path::new("refined.h5"), &chain)?;
+```
+
+- `compose_field(chain, reference)`: `T(x) − x` at every voxel of `reference`, as
+  `antsApplyTransforms --compose` (moved here from the command-line crate).
+- `invert_field(field, initial, options)`: the inverse `v` of `x ↦ x + u(x)`. The update is the
+  fixed-point step of ITK's `InvertDisplacementFieldImageFilter`, but the residual
+  `‖v(y) + u(y + v(y))‖` is measured in millimetres, the iteration stops when the largest residual
+  is at most `max_residual_mm` (default 0.01 mm) or after `max_iterations` (default 200), the mean
+  residual is not a stopping rule, and the boundary is not set to zero. Voxels still above the
+  tolerance then get one Newton step, kept where it lowers their residual. `InversionReport`
+  gives the iterations, whether the tolerance was reached, the Newton counts, the mean and largest
+  residual, the number of voxels above `failed_residual_mm` (default 0.1 mm, counted as not
+  inverted) and the residual of every voxel as a volume. Where `y + v(y)` leaves the field's grid,
+  `u` counts as zero, so such voxels show up in the residual.
+  `fastwarp_reg::field_ops::invert_displacement_field` is unchanged: the filter as SyN runs it.
+- `jacobian_determinant(field)`: `det(I + ∇u)` at every voxel, with central differences in
+  physical coordinates (one-sided on the faces).
+- `jacobian_stats(field, mask)`: the determinant's voxel count, minimum, maximum and mean over the
+  voxels inside a mask (a mask on another grid is tested at each voxel centre), the voxels at or
+  below 0 (folds) and below 0.2 (strong compression, folds included), and their volumes in mm³.
+- `TransformChain::prepend` adds an element that is applied last (`push` adds one that is applied
+  first). `write_transform_file` writes a chain by file extension: `.h5` for any chain, `.mat`
+  for affine transforms only, `.nii` / `.nii.gz` for exactly one displacement field.
+
+The tests are in `crates/fastwarp-reg/tests/dense_field.rs`: smooth fields on straight and oblique
+grids invert below 0.01 mm, a translation reports the voxels that leave the grid, the Newton step
+lowers the residual of a short iteration, affine fields have the determinant of their matrix, a
+synthetic fold is found and measured with and without masks, and chains round-trip through
+`.h5`, `.nii.gz` and `.mat` files.
