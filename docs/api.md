@@ -383,27 +383,27 @@ let values = eval.evaluate_grid(&ctx, &field, &grid)?;
 - Grids larger than the device's storage binding limit run in slabs.
 
 `crates/fastwarp-gpu/tests/landmark_gpu.rs` compares the GPU with the CPU on the 2 mm grid of a 1 mm
-MNI template (98 × 116 × 94 voxels) with 500 landmarks of 15 mm, 50 mm and 5 to 50 mm on a straight and
-an oblique grid, on an oblique 512 × 512 plane, on thin, nearly orthogonal and sheared grids with
-landmarks outside, and on a 256³ grid in slabs under the WebGPU default limits; it fails above
-1e-5 mm. On an Intel Arc 140V the largest difference was 2.2e-6 mm (Vulkan, DX12 and the WARP
-software adapter gave the same values).
+MNI template (98 × 116 × 94 voxels) with 500 landmarks of 15 mm (stiffness 0.1 and 0), 50 mm and
+5 to 50 mm on a straight and an oblique grid, on an oblique 512 × 512 plane, on thin, nearly
+orthogonal and sheared grids with landmarks outside, and on a 240 × 240 × 200 grid in slabs under the
+WebGPU default limits; it fails above 1e-5 mm. On an Intel Arc 140V the largest difference was
+2.2e-6 mm (Vulkan, DX12 and the WARP software adapter gave the same values).
 
 The ignored test `gpu_grid_evaluation_meets_the_time_budget`
 (`cargo test --release -p fastwarp-gpu --test landmark_gpu -- --ignored --nocapture`) prints the
 medians of the CPU and the GPU for that grid and for an oblique 512 × 512 plane, the GPU times
 including the tile lists, the upload and the readback, and fails when the fit plus the GPU grid
 take longer than 0.1 s or the GPU plane longer than 33 ms with radii of 15 mm. On the Arc 140V
-(fit about 0.055 s on its CPU):
+(fit 0.05 to 0.06 s on its CPU; ranges of two runs on a machine in other use):
 
 | Radii | Grid, CPU | Grid, GPU | Plane, CPU | Plane, GPU |
 |---|---|---|---|---|
-| 15 mm | 0.031 s | 0.016 s | 0.055 s | 0.021 s |
-| 50 mm | 0.164 s | 0.059 s | 0.182 s | 0.049 s |
-| 5 to 50 mm | 0.091 s | 0.048 s | 0.159 s | 0.037 s |
+| 15 mm | 0.030 to 0.031 s | 0.016 s | 0.056 to 0.059 s | 0.021 s |
+| 50 mm | 0.16 to 0.21 s | 0.065 to 0.094 s | 0.17 to 0.25 s | 0.058 to 0.063 s |
+| 5 to 50 mm | 0.087 to 0.114 s | 0.058 to 0.079 s | 0.13 to 0.18 s | 0.043 to 0.075 s |
 
-With radii of 50 mm or a mix up to 50 mm, the fit plus the GPU grid (0.11 s) and the GPU plane
-(37 to 49 ms) are above those targets.
+With radii of 50 mm or a mix up to 50 mm, the fit plus the GPU grid (0.11 to 0.15 s) and the GPU
+plane (43 to 75 ms) are above those targets.
 
 ## Rust: dense fields, inversion and Jacobian
 

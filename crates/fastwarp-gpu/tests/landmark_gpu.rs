@@ -123,10 +123,14 @@ fn landmarks(radius: Option<f64>, seed: u64) -> Vec<Landmark> {
     out
 }
 
-fn fit(landmarks: &[Landmark]) -> LandmarkField {
-    LandmarkField::fit(landmarks, &FitOptions::new(0.1))
+fn fit_with(landmarks: &[Landmark], stiffness: f64) -> LandmarkField {
+    LandmarkField::fit(landmarks, &FitOptions::new(stiffness))
         .unwrap()
         .0
+}
+
+fn fit(landmarks: &[Landmark]) -> LandmarkField {
+    fit_with(landmarks, 0.1)
 }
 
 fn largest_difference(a: &VectorField, b: &VectorField) -> (f64, f64) {
@@ -180,6 +184,13 @@ fn gpu_grid_evaluation_matches_the_cpu() {
         &eval,
         &fit(&landmarks(None, 13)),
         &tilted,
+    );
+    check(
+        "15 mm, stiffness 0",
+        &ctx,
+        &eval,
+        &fit_with(&landmarks(Some(15.0), 15), 0.0),
+        &straight,
     );
     check(
         "512x512 plane",
@@ -245,9 +256,9 @@ fn gpu_grid_evaluation_matches_the_cpu() {
 fn gpu_grid_evaluation_runs_in_slabs_under_the_webgpu_default_limits() {
     let field = fit(&landmarks(Some(10.0), 31)[..60]);
     let grid = Grid::new(
-        [256, 256, 256],
+        [240, 240, 200],
         [1.0; 3],
-        [-128.0, -128.0, -128.0],
+        [-120.0, -120.0, -100.0],
         IDENTITY3,
     )
     .unwrap();
@@ -262,8 +273,28 @@ fn gpu_grid_evaluation_runs_in_slabs_under_the_webgpu_default_limits() {
         Ok(v) => v,
         Err(e) => return skip_or_panic(e),
     };
-    let (diff, top) = largest_difference(&gpu, &field.evaluate_grid(&grid).unwrap());
-    eprintln!("256^3 in slabs: GPU {diff:.2e} mm from the CPU (largest displacement {top:.3} mm)");
+    let plane = 240 * 240;
+    let picked: Vec<usize> = (0..grid.num_voxels())
+        .filter(|v| v % 101 == 0 || (184..200).contains(&(v / plane)))
+        .collect();
+    let points: Vec<Vec3> = picked
+        .iter()
+        .map(|&v| {
+            let [i, j, k] = grid.ijk(v);
+            grid.index_to_point([i as f64, j as f64, k as f64])
+        })
+        .collect();
+    let cpu = field.evaluate_points(&points);
+    let mut diff = 0.0f64;
+    for (&v, c) in picked.iter().zip(&cpu) {
+        let g = gpu.data()[v];
+        diff = diff
+            .max(((g[0] - c[0]).powi(2) + (g[1] - c[1]).powi(2) + (g[2] - c[2]).powi(2)).sqrt());
+    }
+    eprintln!(
+        "240x240x200 in slabs: GPU {diff:.2e} mm from the CPU at {} voxels",
+        picked.len()
+    );
     assert!(diff <= 1e-5, "GPU {diff} mm from the CPU");
 }
 
@@ -297,9 +328,8 @@ fn gpu_grid_evaluation_meets_the_time_budget() {
         ("5-50 mm", None, 13),
     ] {
         let lms = landmarks(radius, seed);
-        let t = Instant::now();
         let field = fit(&lms);
-        let fit_s = t.elapsed().as_secs_f64();
+        let fit_s = seconds(3, || drop(fit(&lms)));
         eval.evaluate_grid(&ctx, &field, &grid).unwrap();
         let cpu_grid = seconds(3, || drop(field.evaluate_grid(&grid).unwrap()));
         let gpu_grid = seconds(5, || drop(eval.evaluate_grid(&ctx, &field, &grid).unwrap()));

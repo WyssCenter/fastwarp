@@ -3,8 +3,8 @@
 ## Unreleased
 
 - New: for Rust callers, `fastwarp_gpu::GpuLandmarkEval` evaluates a landmark field on a grid on the
-  GPU, within 1e-5 mm of `LandmarkField::evaluate_grid` (2.2e-6 mm or less in the tests, which
-  include fields whose terms cancel to one part in 49 000). It works in double-single arithmetic
+  GPU. The tests require it to stay within 1e-5 mm of `LandmarkField::evaluate_grid`; it stayed
+  within 2.2e-6 mm, also for fields whose terms cancel to one part in 49 000. It works in double-single arithmetic
   from tables of the Gaussian per axis; grids with sheared axes are evaluated on the CPU. On one
   Intel Arc 140V, 500 landmarks of 15 mm fill a 2 mm template grid in 0.016 s (CPU 0.031 s) and an
   oblique 512 × 512 plane in 0.021 s (CPU 0.055 s); with radii up to 50 mm the grid takes 0.048 to

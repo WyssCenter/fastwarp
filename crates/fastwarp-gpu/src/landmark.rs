@@ -91,9 +91,9 @@ impl GpuLandmarkEval {
 
     /// Whether [`Self::evaluate_grid`] runs `field` on `grid` on the device (`false`: the
     /// grid's axes are too far from orthogonal for the series of the cross term, and the CPU
-    /// evaluates it).
+    /// evaluates it, or the grid's direction is singular, and [`Self::evaluate_grid`] fails).
     pub fn runs_on_device(field: &LandmarkField, grid: &Grid) -> bool {
-        field.is_empty() || matches!(prepare(field, grid), Ok(Some(_)))
+        field.is_empty() || matches!(prepare(field, grid, 1), Ok(Some(_)))
     }
 
     /// `field` at every voxel of `grid`, within about 1e-10 of the largest sum of absolute
@@ -125,7 +125,13 @@ impl GpuLandmarkEval {
         let prep = if field.is_empty() {
             None
         } else {
-            match prepare(field, grid)? {
+            let limit = ctx.device.limits().max_storage_buffer_binding_size;
+            let tile_z = if nz < TILE_Z || (3 * plane * TILE_Z * 4) as u64 > limit {
+                1
+            } else {
+                TILE_Z
+            };
+            match prepare(field, grid, tile_z)? {
                 Some(p) => Some(p),
                 None => {
                     return field
@@ -295,15 +301,7 @@ fn axis_range(centre: f64, half: f64, n: usize) -> Option<(usize, usize)> {
     Some((lo as usize, hi as usize))
 }
 
-fn tile_extent(grid: &Grid) -> [usize; 3] {
-    [
-        TILE_XY,
-        TILE_XY,
-        if grid.size()[2] < TILE_Z { 1 } else { TILE_Z },
-    ]
-}
-
-fn prepare(field: &LandmarkField, grid: &Grid) -> GpuResult<Option<Prepared>> {
+fn prepare(field: &LandmarkField, grid: &Grid, tile_z: usize) -> GpuResult<Option<Prepared>> {
     let size = grid.size();
     let spacing = grid.spacing();
     let mut m = grid.direction();
@@ -322,7 +320,7 @@ fn prepare(field: &LandmarkField, grid: &Grid) -> GpuResult<Option<Prepared>> {
     let gram = [g(0, 0), g(1, 1), g(2, 2)];
     let cross = [2.0 * g(0, 1), 2.0 * g(0, 2), 2.0 * g(1, 2)];
     let crossed = cross.iter().any(|c| *c != 0.0);
-    let ext = tile_extent(grid);
+    let ext = [TILE_XY, TILE_XY, tile_z];
     let tiles = [
         size[0].div_ceil(ext[0]),
         size[1].div_ceil(ext[1]),

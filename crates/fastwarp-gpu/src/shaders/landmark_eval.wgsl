@@ -35,32 +35,17 @@ fn opaque(x: f32) -> f32 {
 fn two_sum(a: f32, b: f32) -> vec2<f32> {
     let s = opaque(a + b);
     let v = opaque(s - a);
-    return vec2<f32>(s, (a - (s - v)) + (b - v));
+    let t = opaque(s - v);
+    return vec2<f32>(s, (a - t) + (b - v));
 }
 
 fn quick_two_sum(a: f32, b: f32) -> vec2<f32> {
     let s = opaque(a + b);
-    return vec2<f32>(s, b - (s - a));
-}
-
-fn df_add(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let s = two_sum(a.x, b.x);
-    let t = two_sum(a.y, b.y);
-    let u = quick_two_sum(s.x, s.y + t.x);
-    return quick_two_sum(u.x, u.y + t.y);
+    return vec2<f32>(s, b - opaque(s - a));
 }
 
 fn high_bits(a: f32) -> f32 {
     return bitcast<f32>(bitcast<u32>(a) & 0xfffff000u);
-}
-
-fn df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
-    let ah = high_bits(a.x);
-    let al = a.x - ah;
-    let bh = high_bits(b.x);
-    let bl = b.x - bh;
-    let s = two_sum(ah * bh, ah * bl + al * bh);
-    return quick_two_sum(s.x, s.y + (al * bl + (a.x * b.y + a.y * b.x)));
 }
 
 fn df_add_fast(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
@@ -69,8 +54,15 @@ fn df_add_fast(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
 }
 
 fn mul_split(ah: f32, al: f32, a_lo: f32, bh: f32, bl: f32, b: vec2<f32>) -> vec2<f32> {
-    let s = two_sum(ah * bh, ah * bl + al * bh);
-    return quick_two_sum(s.x, s.y + (al * bl + ((ah + al) * b.y + a_lo * b.x)));
+    let s = two_sum(ah * bh, ah * bl);
+    let t = two_sum(s.x, al * bh);
+    return quick_two_sum(t.x, (s.y + t.y) + (al * bl + ((ah + al) * b.y + a_lo * b.x)));
+}
+
+fn df_mul(a: vec2<f32>, b: vec2<f32>) -> vec2<f32> {
+    let ah = high_bits(a.x);
+    let bh = high_bits(b.x);
+    return mul_split(ah, a.x - ah, a.y, bh, b.x - bh, b);
 }
 
 fn df_le(a: vec2<f32>, b: vec2<f32>) -> bool {

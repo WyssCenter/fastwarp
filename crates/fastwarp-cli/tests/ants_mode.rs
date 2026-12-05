@@ -1579,6 +1579,10 @@ fn linear_moving_masks_and_histogram_matching_agree_with_ants() {
              FastWarp is {err:.6} mm from ANTs"
         );
         assert!(
+            ants_effect > 0.02,
+            "{what}: the option moves ANTs' affine by only {ants_effect} mm in 5 iterations"
+        );
+        assert!(
             err < 0.01 * ants_effect,
             "{what}: after 5 iterations FastWarp is {err} mm from ANTs, the option moves ANTs by \
              {ants_effect} mm (measured on Vulkan, DX12, WARP and the CPU engine: at most 0.03% \
