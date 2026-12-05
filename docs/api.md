@@ -356,6 +356,55 @@ landmarks and evaluates them on a 2 mm grid of a 1 mm MNI template (98 × 116 ×
 fails above 0.5 s. On one 8-thread laptop CPU this took 0.07 to 0.24 s with radii of 15 mm, 50 mm
 and a mix of 5 to 50 mm, and with an oblique grid.
 
+### On the GPU
+
+`fastwarp_gpu::GpuLandmarkEval` evaluates a fitted field on a grid on the GPU and returns the same
+`VectorField` as `LandmarkField::evaluate_grid`:
+
+```rust
+use fastwarp_gpu::{BackendSelect, GpuContext, GpuLandmarkEval};
+
+let ctx = GpuContext::new(&BackendSelect::from_env()?)?;
+let eval = GpuLandmarkEval::new(&ctx)?;
+let values = eval.evaluate_grid(&ctx, &field, &grid)?;
+```
+
+- A fit can give coefficients far larger than the displacement (terms that largely cancel; with
+  500 landmarks of 5 to 50 mm the sum of the absolute terms at a voxel reached 49 000 times the
+  field there). The kernel therefore adds and multiplies in double-single arithmetic (pairs of
+  `float32`) and evaluates no exponential: the host tabulates, per landmark and grid axis, the
+  axis's share of the squared distance and of the Gaussian in `float64`, and the GPU multiplies
+  the three factors. The error-free sums are written so that a shader compiler cannot simplify
+  them away, which some compilers otherwise do.
+- The tables need the grid's axes to be orthogonal. Small departures (directions rounded in a
+  NIfTI header) enter through a short series; a grid whose cross term can exceed `1e-3` of `ρ²`
+  within a landmark's support (a sheared grid) is evaluated on the CPU instead.
+  `GpuLandmarkEval::runs_on_device(field, grid)` tells which.
+- Grids larger than the device's storage binding limit run in slabs.
+
+`crates/fastwarp-gpu/tests/landmark_gpu.rs` compares the GPU with the CPU on the 2 mm grid of a 1 mm
+MNI template (98 × 116 × 94 voxels) with 500 landmarks of 15 mm, 50 mm and 5 to 50 mm on a straight and
+an oblique grid, on an oblique 512 × 512 plane, on thin, nearly orthogonal and sheared grids with
+landmarks outside, and on a 256³ grid in slabs under the WebGPU default limits; it fails above
+1e-5 mm. On an Intel Arc 140V the largest difference was 2.2e-6 mm (Vulkan, DX12 and the WARP
+software adapter gave the same values).
+
+The ignored test `gpu_grid_evaluation_meets_the_time_budget`
+(`cargo test --release -p fastwarp-gpu --test landmark_gpu -- --ignored --nocapture`) prints the
+medians of the CPU and the GPU for that grid and for an oblique 512 × 512 plane, the GPU times
+including the tile lists, the upload and the readback, and fails when the fit plus the GPU grid
+take longer than 0.1 s or the GPU plane longer than 33 ms with radii of 15 mm. On the Arc 140V
+(fit about 0.055 s on its CPU):
+
+| Radii | Grid, CPU | Grid, GPU | Plane, CPU | Plane, GPU |
+|---|---|---|---|---|
+| 15 mm | 0.031 s | 0.016 s | 0.055 s | 0.021 s |
+| 50 mm | 0.164 s | 0.059 s | 0.182 s | 0.049 s |
+| 5 to 50 mm | 0.091 s | 0.048 s | 0.159 s | 0.037 s |
+
+With radii of 50 mm or a mix up to 50 mm, the fit plus the GPU grid (0.11 s) and the GPU plane
+(37 to 49 ms) are above those targets.
+
 ## Rust: dense fields, inversion and Jacobian
 
 The module `fastwarp_reg::dense_field` turns a transform chain into one displacement field,

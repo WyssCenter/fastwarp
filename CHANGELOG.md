@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- New: for Rust callers, `fastwarp_gpu::GpuLandmarkEval` evaluates a landmark field on a grid on the
+  GPU, within 1e-5 mm of `LandmarkField::evaluate_grid` (2.2e-6 mm or less in the tests, which
+  include fields whose terms cancel to one part in 49 000). It works in double-single arithmetic
+  from tables of the Gaussian per axis; grids with sheared axes are evaluated on the CPU. On one
+  Intel Arc 140V, 500 landmarks of 15 mm fill a 2 mm template grid in 0.016 s (CPU 0.031 s) and an
+  oblique 512 × 512 plane in 0.021 s (CPU 0.055 s); with radii up to 50 mm the grid takes 0.048 to
+  0.059 s and the plane 0.037 to 0.049 s.
+
+- Fixed: the test `linear_moving_masks_and_histogram_matching_agree_with_ants` failed on some CI
+  runners. antsRegistration with two threads did not repeat itself (ten runs of one case gave
+  affines up to 0.5 mm apart); it now runs with one thread and gave the same result ten times.
+  FastWarp gave the same result in 20 runs on one GPU, but its 32-bit arithmetic rounds a little
+  differently on each GPU and driver, and the full rigid and affine runs of this test amplify that
+  to up to 0.30 of the start offset (Vulkan, DX12 and WARP on one machine). The test now compares
+  the effect of the masks and of histogram matching after five iterations, where all of them
+  agreed with ANTs to 0.03% of that effect, and keeps a looser check on the full runs.
+
 - New: for Rust callers, `fastwarp_reg::dense_field`. `invert_field` inverts a displacement field
   until the largest residual is below a tolerance in millimetres (default 0.01 mm, at most 200
   iterations), then gives the voxels still above it one Newton step, and reports the mean and
