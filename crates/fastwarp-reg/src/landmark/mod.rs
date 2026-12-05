@@ -31,7 +31,10 @@
 //!
 //! Everything runs in `f64`. The system is solved by Cholesky when the matrix is positive definite,
 //! its condition number is below [`CHOLESKY_MAX_CONDITION`] and its smallest singular value is at
-//! least [`CHOLESKY_MIN_MARGIN`] times the cutoff; otherwise by the pseudo-inverse, which zeroes the
+//! least [`CHOLESKY_MIN_MARGIN`] times the cutoff; for this test the largest singular value is
+//! bounded from above by the infinity norm and the smallest comes from an inverse iteration that
+//! must converge (at least 30 steps).
+//! Otherwise the system is solved by the pseudo-inverse, which zeroes the
 //! singular values at or below an absolute cutoff ([`DEFAULT_SINGULAR_VALUE_CUTOFF`], the tolerance
 //! WarpDrive passes to its SVD). [`SolverReport`] says which path ran and what it found.
 //!
@@ -39,6 +42,9 @@
 //! term is below `exp(−16) ≈ 1.13e-7` times `‖c_l‖` ([`LandmarkField::cutoff_error_bound`]).
 //! [`LandmarkField::evaluate_grid`] visits only the voxels inside each landmark's support and runs
 //! the slices in parallel; [`LandmarkField::evaluate_points`] bins the landmarks in space.
+//!
+//! A fit costs `O(M³)` time and holds a few `M × M` matrices in `f64` (about 10 MB at
+//! `M = 500`, 1 GB at `M = 5000`); there is no limit on `M`.
 //!
 //! All positions are in one physical frame in millimetres, the frame of the [`Grid`] the field is
 //! evaluated on (ITK LPS for this crate). The model is invariant under translations and commutes with
@@ -142,11 +148,12 @@ pub struct SolverReport {
     /// Singular values zeroed by the cutoff (the dropped directions), largest first; the same three
     /// times over in a `3M × 3M` formulation.
     pub dropped_singular_values: Vec<f64>,
-    /// Largest singular value (an estimate from below on the Cholesky path).
+    /// Largest singular value (a power-iteration estimate from below on the Cholesky path).
     pub largest_singular_value: f64,
     /// Smallest singular value (an estimate from above on the Cholesky path).
     pub smallest_singular_value: f64,
-    /// Largest over smallest singular value; infinite for a singular matrix.
+    /// Largest over smallest singular value (from the estimates on the Cholesky path); infinite
+    /// for a singular matrix.
     pub condition: f64,
     /// Cutoff the pseudo-inverse used (or would have used).
     pub singular_value_cutoff: f64,
@@ -331,10 +338,12 @@ impl LandmarkField {
             match dense::cholesky(&a, m) {
                 None => report.cholesky_rejected = Some("not positive definite"),
                 Some(l) => {
-                    let largest = dense::largest_eigenvalue(&a, m);
-                    let smallest = dense::smallest_eigenvalue(&l, m);
-                    let condition = largest / smallest;
-                    if !(condition.is_finite() && condition < CHOLESKY_MAX_CONDITION) {
+                    let (largest, largest_ok) = dense::largest_eigenvalue(&a, m);
+                    let (smallest, smallest_ok) = dense::smallest_eigenvalue(&l, m);
+                    let bound = dense::infinity_norm(&a, m) / smallest;
+                    if !(largest_ok && smallest_ok) {
+                        report.cholesky_rejected = Some("eigenvalue estimates did not converge");
+                    } else if !(bound.is_finite() && bound < CHOLESKY_MAX_CONDITION) {
                         report.cholesky_rejected = Some("condition number too large");
                     } else if smallest < CHOLESKY_MIN_MARGIN * cutoff {
                         report.cholesky_rejected =
@@ -345,7 +354,7 @@ impl LandmarkField {
                         report.rank = m;
                         report.largest_singular_value = largest;
                         report.smallest_singular_value = smallest;
-                        report.condition = condition;
+                        report.condition = largest / smallest;
                         solved = true;
                     }
                 }

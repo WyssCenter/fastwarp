@@ -319,6 +319,11 @@ fn grid_evaluation_matches_point_evaluation() {
         let worst = parity(&field, &grid);
         assert!(worst < 1e-12, "{dir:?}: {worst}");
     }
+    let thin = Grid::new([1, 23, 17], [1.0, 0.8, 1.2], [5.0, -6.0, -9.0], oblique).unwrap();
+    assert!(parity(&field, &thin) < 1e-12);
+    let far = Grid::new([9, 9, 9], [1.0; 3], [500.0, 0.0, 0.0], IDENTITY3).unwrap();
+    let values = field.evaluate_grid(&far).unwrap();
+    assert!(values.data().iter().all(|v| *v == [0.0; 3]));
 }
 
 #[test]
@@ -359,6 +364,12 @@ fn ill_conditioned_paths_fall_back_to_the_pseudo_inverse() {
     assert_eq!(report.path, SolverPath::PseudoInverse);
     assert!(report.cholesky_rejected.is_some());
     assert!(report.rank < 200);
+    assert_eq!(report.rank + report.dropped_singular_values.len(), 200);
+    assert!(report
+        .dropped_singular_values
+        .iter()
+        .all(|s| *s <= report.singular_value_cutoff));
+    assert!(report.smallest_singular_value <= report.singular_value_cutoff);
     let u = field.evaluate([50.0, 0.0, 0.0]);
     assert!(u.iter().all(|v| v.is_finite()));
     let (forced, _) = LandmarkField::fit(
@@ -435,9 +446,9 @@ fn no_landmarks_give_the_zero_field_and_bad_input_is_refused() {
     assert!(LandmarkField::fit(&[good], &options).is_err());
 }
 
-fn performance_case(radius: f64, mixed: bool) -> (f64, f64, f64, SolverPath) {
+fn performance_case(radius: f64, mixed: bool, direction: Mat3) -> (f64, f64, f64, SolverPath) {
     let mut rng = Lcg(11);
-    let template = Grid::new([197, 233, 189], [1.0; 3], [-98.0, -134.0, -72.0], IDENTITY3).unwrap();
+    let template = Grid::new([197, 233, 189], [1.0; 3], [-98.0, -134.0, -72.0], direction).unwrap();
     let grid = interaction_grid(&template, 2.0).unwrap();
     let mut landmarks = Vec::with_capacity(500);
     for path in 0..5 {
@@ -477,9 +488,10 @@ fn performance_case(radius: f64, mixed: bool) -> (f64, f64, f64, SolverPath) {
     let _ = field.evaluate_points(&points);
     let points_s = start.elapsed().as_secs_f64();
     eprintln!(
-        "landmark performance: M = 500, radius {}, grid {:?} at 2 mm: fit {:.3} s ({:?}, rank {}), grid {:.3} s, total {:.3} s; 512x512 points {:.3} s",
+        "landmark performance: M = 500, radius {}, grid {:?} at 2 mm{}: fit {:.3} s ({:?}, rank {}), grid {:.3} s, total {:.3} s; 512x512 points {:.3} s",
         if mixed { "5-50 mm".to_string() } else { format!("{radius} mm") },
         grid.size(),
+        if direction == IDENTITY3 { "" } else { ", oblique" },
         fit_s,
         report.path,
         report.rank,
@@ -497,8 +509,15 @@ fn refit_and_interaction_grid_meet_the_time_budget() {
         .map(|n| n.get())
         .unwrap_or(1);
     eprintln!("landmark performance: {threads} threads");
-    for (radius, mixed) in [(15.0, false), (50.0, false), (0.0, true)] {
-        let (fit_s, grid_s, _, _) = performance_case(radius, mixed);
+    let (c, s) = (0.2f64.cos(), 0.2f64.sin());
+    let oblique: Mat3 = [[c, 0.0, s], [0.0, 1.0, 0.0], [-s, 0.0, c]];
+    for (radius, mixed, direction) in [
+        (15.0, false, IDENTITY3),
+        (50.0, false, IDENTITY3),
+        (0.0, true, IDENTITY3),
+        (50.0, false, oblique),
+    ] {
+        let (fit_s, grid_s, _, _) = performance_case(radius, mixed, direction);
         if !cfg!(debug_assertions) {
             assert!(
                 fit_s + grid_s <= 0.5,

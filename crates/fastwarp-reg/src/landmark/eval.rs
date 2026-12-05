@@ -3,24 +3,24 @@
 
 //! Evaluation of a [`LandmarkField`] on grids and point sets.
 //!
-//! On a grid each landmark visits only the voxels of its support (the box of its cutoff sphere in
-//! index space); landmarks are bucketed per slice and the slices run in parallel. Within a voxel the
-//! terms are added in landmark order, as in [`LandmarkField::evaluate`]. With an orthonormal grid
-//! direction the kernel separates into three 1-D factors per landmark, so a voxel costs two
-//! multiplications instead of an exponential; the result differs from the point evaluation only by
-//! rounding. Other directions use the point formula voxel by voxel.
+//! On a grid each landmark visits only the rows of its support (the box of its cutoff sphere in
+//! index space) and, along each row, only the voxels inside the sphere; landmarks are bucketed per
+//! slice and the slices run in parallel. Within a voxel the terms are added in landmark order, as
+//! in [`LandmarkField::evaluate`]. Along a row the kernel follows a multiplicative recurrence, so a
+//! voxel costs two multiplications instead of an exponential, for any grid direction. The values
+//! differ from the point evaluation by rounding, except that a voxel within rounding distance of a
+//! cutoff sphere may keep or drop that landmark's term (at most `exp(−16)·‖c_l‖`).
 
 use std::collections::HashMap;
 
 use rayon::prelude::*;
 
-use super::{dist2, psi, LandmarkField, CUTOFF_RADII};
+use super::{LandmarkField, CUTOFF_RADII};
 use crate::error::{invalid, Result};
 use crate::field_ops::VectorField;
 use crate::grid::Grid;
-use crate::linalg::{mat3_inverse, Mat3, Vec3};
+use crate::linalg::{mat3_inverse, Vec3};
 
-const ORTHONORMAL_TOLERANCE: f64 = 1e-9;
 const MIN_LANDMARKS_FOR_BINS: usize = 16;
 
 /// The interaction grid of a field spacing: origin and direction of `field_grid`, isotropic
@@ -55,19 +55,6 @@ pub fn interaction_grid(field_grid: &Grid, spacing: f64) -> Result<Grid> {
     )
 }
 
-fn is_orthonormal(d: &Mat3) -> bool {
-    for a in 0..3 {
-        for b in 0..3 {
-            let dot: f64 = (0..3).map(|r| d[r][a] * d[r][b]).sum();
-            let want = if a == b { 1.0 } else { 0.0 };
-            if (dot - want).abs() > ORTHONORMAL_TOLERANCE {
-                return false;
-            }
-        }
-    }
-    true
-}
-
 fn axis_range(centre: f64, half: f64, n: usize) -> Option<(usize, usize)> {
     let lo = (centre - half).ceil().max(0.0);
     let hi = (centre + half).floor().min(n as f64 - 1.0);
@@ -80,19 +67,10 @@ fn axis_range(centre: f64, half: f64, n: usize) -> Option<(usize, usize)> {
 struct Support {
     lo: [usize; 3],
     hi: [usize; 3],
-    reach2: f64,
-    sep: Option<[Vec<(f64, f64)>; 3]>,
 }
 
-fn support(
-    field: &LandmarkField,
-    l: usize,
-    grid: &Grid,
-    half_per_mm: &Vec3,
-    ortho: bool,
-) -> Option<Support> {
-    let rho = field.radii[l];
-    let reach = CUTOFF_RADII * rho;
+fn support(field: &LandmarkField, l: usize, grid: &Grid, half_per_mm: &Vec3) -> Option<Support> {
+    let reach = CUTOFF_RADII * field.radii[l];
     let centre = grid.point_to_index(field.centres[l]);
     let size = grid.size();
     let mut lo = [0usize; 3];
@@ -103,24 +81,66 @@ fn support(
         lo[a] = l0;
         hi[a] = h0;
     }
-    let sep = ortho.then(|| {
-        let spacing = grid.spacing();
-        std::array::from_fn(|a| {
-            (lo[a]..=hi[a])
-                .map(|i| {
-                    let d = spacing[a] * (i as f64 - centre[a]);
-                    let d2 = d * d;
-                    (d2, psi(d2, rho))
-                })
-                .collect()
-        })
-    });
-    Some(Support {
-        lo,
-        hi,
-        reach2: reach * reach,
-        sep,
-    })
+    Some(Support { lo, hi })
+}
+
+/// Adds landmark `l`'s terms to one row of voxels `x(m) = start + m·step`, `m = 0..row.len()`.
+/// Along the row the squared distance is the quadratic `a + b·m + c·m²`, so after the voxels
+/// inside the cutoff sphere are found from its roots the kernel follows the recurrence
+/// `ψ(m + 1) = ψ(m)·r(m)`, `r(m + 1) = r(m)·h`: three exponentials per row.
+fn add_row(row: &mut [Vec3], start: Vec3, step: Vec3, t: Vec3, rho: f64, coef: Vec3) {
+    let reach2 = (CUTOFF_RADII * rho) * (CUTOFF_RADII * rho);
+    let d = [start[0] - t[0], start[1] - t[1], start[2] - t[2]];
+    let a = d[0] * d[0] + d[1] * d[1] + d[2] * d[2];
+    let b = 2.0 * (d[0] * step[0] + d[1] * step[1] + d[2] * step[2]);
+    let c = step[0] * step[0] + step[1] * step[1] + step[2] * step[2];
+    let disc = b * b - 4.0 * c * (a - reach2);
+    if !(disc >= 0.0 && c > 0.0) {
+        return;
+    }
+    let root = disc.sqrt();
+    let last = row.len() as f64 - 1.0;
+    let m0 = ((-b - root) / (2.0 * c)).ceil().max(0.0);
+    let m1 = ((-b + root) / (2.0 * c)).floor().min(last);
+    if !m1.is_finite() || m0 > m1 {
+        return;
+    }
+    let d2 = |m: usize| {
+        let m = m as f64;
+        a + m * (b + c * m)
+    };
+    let (mut m0, mut m1) = (m0 as usize, m1 as usize);
+    while m0 <= m1 && d2(m0) > reach2 {
+        m0 += 1;
+    }
+    while m1 > m0 && d2(m1) > reach2 {
+        m1 -= 1;
+    }
+    if m0 > m1 || d2(m0) > reach2 {
+        return;
+    }
+    let inv = 1.0 / (rho * rho);
+    let first = m0 as f64;
+    let mut w = (-d2(m0) * inv).exp();
+    let mut r = (-(b + c * (2.0 * first + 1.0)) * inv).exp();
+    let h = (-2.0 * c * inv).exp();
+    let cells = &mut row[m0..=m1];
+    if r.is_finite() && h.is_finite() && r < 1e150 {
+        for cell in cells {
+            cell[0] += coef[0] * w;
+            cell[1] += coef[1] * w;
+            cell[2] += coef[2] * w;
+            w *= r;
+            r *= h;
+        }
+    } else {
+        for (m, cell) in (m0..).zip(cells) {
+            let w = (-d2(m) * inv).exp();
+            cell[0] += coef[0] * w;
+            cell[1] += coef[1] * w;
+            cell[2] += coef[2] * w;
+        }
+    }
 }
 
 pub(super) fn evaluate_grid(field: &LandmarkField, grid: &Grid) -> Result<VectorField> {
@@ -131,7 +151,6 @@ pub(super) fn evaluate_grid(field: &LandmarkField, grid: &Grid) -> Result<Vector
         return VectorField::from_vec(*grid, data);
     }
     let direction = grid.direction();
-    let ortho = is_orthonormal(&direction);
     let spacing = grid.spacing();
     let mut scaled = direction;
     for row in &mut scaled {
@@ -145,9 +164,10 @@ pub(super) fn evaluate_grid(field: &LandmarkField, grid: &Grid) -> Result<Vector
         let r = index_from_offset[a];
         (r[0] * r[0] + r[1] * r[1] + r[2] * r[2]).sqrt()
     });
+    let step: Vec3 = [scaled[0][0], scaled[1][0], scaled[2][0]];
     let supports: Vec<Option<Support>> = (0..field.len())
         .into_par_iter()
-        .map(|l| support(field, l, grid, &half_per_mm, ortho))
+        .map(|l| support(field, l, grid, &half_per_mm))
         .collect();
     let mut buckets: Vec<Vec<usize>> = vec![Vec::new(); size[2]];
     for (l, s) in supports.iter().enumerate() {
@@ -162,45 +182,11 @@ pub(super) fn evaluate_grid(field: &LandmarkField, grid: &Grid) -> Result<Vector
         .for_each(|(k, slab)| {
             for &l in &buckets[k] {
                 let Some(s) = &supports[l] else { continue };
-                let c = field.coefficients[l];
-                match &s.sep {
-                    Some([fx, fy, fz]) => {
-                        let (dz2, wz) = fz[k - s.lo[2]];
-                        for j in s.lo[1]..=s.hi[1] {
-                            let (dy2, wy) = fy[j - s.lo[1]];
-                            let dyz2 = dy2 + dz2;
-                            if dyz2 > s.reach2 {
-                                continue;
-                            }
-                            let wyz = wy * wz;
-                            let row = &mut slab[j * nx + s.lo[0]..=j * nx + s.hi[0]];
-                            for (cell, &(dx2, wx)) in row.iter_mut().zip(fx) {
-                                if dx2 + dyz2 <= s.reach2 {
-                                    let w = wx * wyz;
-                                    for a in 0..3 {
-                                        cell[a] += c[a] * w;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    None => {
-                        let t = field.centres[l];
-                        let rho = field.radii[l];
-                        for j in s.lo[1]..=s.hi[1] {
-                            for i in s.lo[0]..=s.hi[0] {
-                                let x = grid.index_to_point([i as f64, j as f64, k as f64]);
-                                let d2 = dist2(x, t);
-                                if d2 <= s.reach2 {
-                                    let w = psi(d2, rho);
-                                    let cell = &mut slab[j * nx + i];
-                                    for a in 0..3 {
-                                        cell[a] += c[a] * w;
-                                    }
-                                }
-                            }
-                        }
-                    }
+                let (t, rho, coef) = (field.centres[l], field.radii[l], field.coefficients[l]);
+                for j in s.lo[1]..=s.hi[1] {
+                    let start = grid.index_to_point([s.lo[0] as f64, j as f64, k as f64]);
+                    let row = &mut slab[j * nx + s.lo[0]..=j * nx + s.hi[0]];
+                    add_row(row, start, step, t, rho, coef);
                 }
             }
         });

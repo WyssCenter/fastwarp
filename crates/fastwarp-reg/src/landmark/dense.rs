@@ -18,7 +18,8 @@ use crate::error::{invalid, Result};
 const PAR_MIN_ROWS: usize = 32;
 const QR_STEPS_PER_EIGENVALUE: usize = 30;
 const ESTIMATE_ITERATIONS: usize = 300;
-const ESTIMATE_TOLERANCE: f64 = 1e-12;
+const ESTIMATE_TOLERANCE: f64 = 1e-10;
+const ESTIMATE_MIN_ITERATIONS: usize = 30;
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
     a.iter().zip(b).map(|(x, y)| x * y).sum()
@@ -89,50 +90,58 @@ fn matvec(a: &[f64], n: usize, v: &[f64]) -> Vec<f64> {
         .collect()
 }
 
-/// Rayleigh quotient of the power iteration that converges to the largest eigenvalue of the
-/// symmetric positive semi-definite `a` (an estimate from below).
-pub(super) fn largest_eigenvalue(a: &[f64], n: usize) -> f64 {
+/// Power iteration for the largest eigenvalue of the symmetric positive semi-definite `a`: the
+/// Rayleigh quotient (an estimate from below) and whether it converged.
+pub(super) fn largest_eigenvalue(a: &[f64], n: usize) -> (f64, bool) {
     let mut v = start_vector(n);
     let mut lambda = 0.0f64;
-    for _ in 0..ESTIMATE_ITERATIONS {
+    for iteration in 0..ESTIMATE_ITERATIONS {
         let w = matvec(a, n, &v);
         let next = dot(&v, &w);
         let norm = dot(&w, &w).sqrt();
         if norm == 0.0 || !norm.is_finite() {
-            return next;
+            return (next, false);
         }
         v = w.into_iter().map(|x| x / norm).collect();
-        let done = (next - lambda).abs() <= ESTIMATE_TOLERANCE * next.abs();
+        let settled = (next - lambda).abs() <= ESTIMATE_TOLERANCE * next.abs();
         lambda = next;
-        if done {
-            break;
+        if settled && iteration + 1 >= ESTIMATE_MIN_ITERATIONS {
+            return (lambda, true);
         }
     }
-    lambda
+    (lambda, false)
 }
 
-/// Inverse iteration with the Cholesky factor `l`: converges to the smallest eigenvalue of the
-/// factored matrix (an estimate from above).
-pub(super) fn smallest_eigenvalue(l: &[f64], n: usize) -> f64 {
+/// Inverse iteration with the Cholesky factor `l` for the smallest eigenvalue of the factored
+/// matrix: the estimate (from above) and whether it converged. The minimum number of iterations
+/// lets a small component along the smallest eigenvector grow before convergence is tested.
+pub(super) fn smallest_eigenvalue(l: &[f64], n: usize) -> (f64, bool) {
     let mut v: Vec<[f64; 1]> = start_vector(n).into_iter().map(|x| [x]).collect();
     let mut mu = 0.0f64;
-    for _ in 0..ESTIMATE_ITERATIONS {
+    for iteration in 0..ESTIMATE_ITERATIONS {
         let mut y = v.clone();
         cholesky_solve(l, n, &mut y);
         let next: f64 = v.iter().zip(&y).map(|(a, b)| a[0] * b[0]).sum();
         let norm = y.iter().map(|x| x[0] * x[0]).sum::<f64>().sqrt();
         if norm == 0.0 || !norm.is_finite() {
-            mu = next;
-            break;
+            return (1.0 / next, false);
         }
         v = y.into_iter().map(|x| [x[0] / norm]).collect();
-        let done = (next - mu).abs() <= ESTIMATE_TOLERANCE * next.abs();
+        let settled = (next - mu).abs() <= ESTIMATE_TOLERANCE * next.abs();
         mu = next;
-        if done {
-            break;
+        if settled && iteration + 1 >= ESTIMATE_MIN_ITERATIONS {
+            return (1.0 / mu, true);
         }
     }
-    1.0 / mu
+    (1.0 / mu, false)
+}
+
+/// The infinity norm (largest absolute row sum) of `a`: an upper bound of its largest absolute
+/// eigenvalue.
+pub(super) fn infinity_norm(a: &[f64], n: usize) -> f64 {
+    a.chunks(n)
+        .map(|row| row.iter().map(|x| x.abs()).sum::<f64>())
+        .fold(0.0f64, f64::max)
 }
 
 struct Reflector {
@@ -419,7 +428,7 @@ mod tests {
     }
 
     #[test]
-    fn pseudo_inverse_matches_cholesky_and_estimates_bracket_the_spectrum() {
+    fn pseudo_inverse_matches_cholesky_on_spd_systems() {
         let n = 60;
         let a = random_spd(n, 11, 0.1);
         let b: Vec<[f64; 3]> = (0..n)
@@ -437,12 +446,44 @@ mod tests {
                 assert!((xi[w] - yi[w]).abs() < 1e-9 * (1.0 + yi[w].abs()));
             }
         }
-        let max = eig.values().iter().cloned().fold(f64::MIN, f64::max);
-        let min = eig.values().iter().cloned().fold(f64::MAX, f64::min);
-        let max_est = largest_eigenvalue(&a, n);
-        let min_est = smallest_eigenvalue(&l, n);
-        assert!(max_est <= max * (1.0 + 1e-12) && max_est > 0.999 * max);
-        assert!(min_est >= min * (1.0 - 1e-12) && min_est < 1.001 * min);
+    }
+
+    #[test]
+    fn eigenvalue_estimates_converge_and_bracket_the_spectrum() {
+        let n = 30;
+        let u: Vec<f64> = (0..n).map(|i| ((i * 7 + 3) % 11) as f64 - 5.0).collect();
+        let uu = dot(&u, &u);
+        let lambda: Vec<f64> = (0..n).map(|i| 0.01 * 1.25f64.powi(i as i32)).collect();
+        let mut a = vec![0.0; n * n];
+        for i in 0..n {
+            for j in 0..n {
+                let mut s = 0.0;
+                for k in 0..n {
+                    let hik = f64::from(u8::from(i == k)) - 2.0 * u[i] * u[k] / uu;
+                    let hjk = f64::from(u8::from(j == k)) - 2.0 * u[j] * u[k] / uu;
+                    s += hik * lambda[k] * hjk;
+                }
+                a[i * n + j] = s;
+            }
+        }
+        for i in 0..n {
+            for j in 0..i {
+                a[j * n + i] = a[i * n + j];
+            }
+        }
+        let (max, min) = (lambda[n - 1], lambda[0]);
+        let l = cholesky(&a, n).unwrap();
+        let (max_est, max_ok) = largest_eigenvalue(&a, n);
+        let (min_est, min_ok) = smallest_eigenvalue(&l, n);
+        assert!(max_ok && min_ok);
+        assert!(infinity_norm(&a, n) >= max);
+        assert!((max_est / max - 1.0).abs() < 1e-8, "{max_est} vs {max}");
+        assert!((min_est / min - 1.0).abs() < 1e-8, "{min_est} vs {min}");
+        let mut got = SymEigen::new(a, n).unwrap().values().to_vec();
+        got.sort_by(f64::total_cmp);
+        for (g, w) in got.iter().zip(&lambda) {
+            assert!((g - w).abs() < 1e-12 * max, "{g} vs {w}");
+        }
     }
 
     #[test]
