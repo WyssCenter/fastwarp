@@ -275,7 +275,7 @@ fn gpu_grid_evaluation_runs_in_slabs_under_the_webgpu_default_limits() {
     };
     let plane = 240 * 240;
     let picked: Vec<usize> = (0..grid.num_voxels())
-        .filter(|v| v % 101 == 0 || (184..200).contains(&(v / plane)))
+        .filter(|v| v % 101 == 0 || (176..200).contains(&(v / plane)))
         .collect();
     let points: Vec<Vec3> = picked
         .iter()

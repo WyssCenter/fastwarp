@@ -16,8 +16,8 @@
 //! the CPU. A voxel takes a landmark's term where the squared distance is at most `(4ρ)²`, as on
 //! the CPU, and the terms are added in landmark order.
 //!
-//! The host splits the grid into tiles of 8 × 8 × 4 voxels (8 × 8 × 1 for grids thinner than four
-//! voxels) and lists per tile the landmarks whose support meets it; large grids run in slabs of
+//! The host splits the grid into tiles of 8 × 8 × 8 voxels (8 × 8 × 1 for grids thinner than eight
+//! voxels or when eight slices exceed the storage binding limit) and lists per tile the landmarks whose support meets it; large grids run in slabs of
 //! whole tiles along the third axis, each within the device's storage binding limit.
 
 use bytemuck::{Pod, Zeroable};
