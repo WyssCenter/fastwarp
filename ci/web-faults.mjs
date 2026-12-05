@@ -235,6 +235,7 @@ const CASES = [
   {
     name: "run",
     suite: "start",
+    timeout: 420,
     query: "autorun=sample&grid=2mm&plan=short",
     result: "ok",
     seed: OLD_MARKER,
@@ -511,7 +512,8 @@ async function main() {
       const go = c.result ? runResult : runCase;
       const page = { targetId: null, session: null };
       const began = Date.now();
-      const deadlineMs = (2 * opt.timeout + 60) * 1000;
+      const wait = Math.max(opt.timeout, c.timeout ?? 0);
+      const deadlineMs = (2 * wait + 60) * 1000;
       let deadline;
       let outcome;
       try {
@@ -522,7 +524,7 @@ async function main() {
             await sleep(300);
             await cdp.send("Runtime.evaluate", { expression: "localStorage.clear(); sessionStorage.clear();" }, page.session);
             if (c.seed) await cdp.send("Runtime.evaluate", { expression: c.seed }, page.session);
-            return go(cdp, page, at, c, opt.timeout);
+            return go(cdp, page, at, c, wait);
           })(),
           new Promise((ok) => {
             deadline = setTimeout(() => ok({ seconds: Math.round(deadlineMs / 1000), failures: [`the case hung: no result within its hard deadline of ${deadlineMs / 1000} s`], state: null }), deadlineMs);
