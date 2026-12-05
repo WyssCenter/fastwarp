@@ -4,6 +4,7 @@
 //! ANTs-style transform sets: dispatch by file type and the `Composite.h5` /
 //! `InverseComposite.h5` pair.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
 use crate::error::{unsupported, RegError, Result};
@@ -12,7 +13,7 @@ use crate::transform::composite::{TransformChain, TransformElem};
 use crate::transform::field::DisplacementField;
 use crate::transform::field_nifti::{parse_field_nifti, read_field_nifti, write_field_nifti};
 use crate::transform::itk_h5::{parse_h5, read_h5_file, write_h5_file};
-use crate::transform::itk_mat::{parse_mat, read_mat_file, write_mat_file};
+use crate::transform::itk_mat::{format_mat, parse_mat, read_mat_file};
 use crate::transform::itk_txt::{parse_text, read_text_file};
 
 /// Suffix of the forward composite, appended to an output prefix.
@@ -79,7 +80,13 @@ pub fn write_transform_file(path: &Path, chain: &TransformChain) -> Result<()> {
                 "an empty chain in a .mat file",
             ));
         }
-        write_mat_file(path, chain.queue())
+        let bytes = format_mat(chain.queue())?;
+        crate::fs_write::write_complete(path, |out| {
+            out.write_all(&bytes).map_err(|source| RegError::Io {
+                path: path.to_path_buf(),
+                source,
+            })
+        })
     } else if name.ends_with(".nii") || name.ends_with(".nii.gz") {
         match chain.queue() {
             [TransformElem::DisplacementField(f)] => write_field_nifti(path, f),

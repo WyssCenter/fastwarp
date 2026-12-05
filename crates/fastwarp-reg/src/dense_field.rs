@@ -62,7 +62,7 @@ pub fn compose_field(chain: &TransformChain, reference: &Grid) -> Result<Displac
 pub struct InversionOptions {
     /// Most fixed-point iterations (each measures the residual, then updates the inverse).
     pub max_iterations: u32,
-    /// The iteration stops once the largest residual is at most this (mm).
+    /// The iteration stops once the largest residual is below this (mm).
     pub max_residual_mm: f64,
     /// A voxel whose final residual is above this (mm) counts as not inverted.
     pub failed_residual_mm: f64,
@@ -108,6 +108,43 @@ fn norm(v: Vec3) -> f64 {
     (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt()
 }
 
+fn check_finite(field: &VectorField, what: &'static str) -> Result<()> {
+    if field.data().iter().flatten().all(|v| v.is_finite()) {
+        Ok(())
+    } else {
+        Err(invalid(what, "the field has values that are not finite"))
+    }
+}
+
+/// `∇u` (physical coordinates) of the linearly interpolated field at `p`: differences half a
+/// voxel to either side in index space, one-sided where that leaves the buffer, zero outside it
+/// (where the field counts as zero).
+fn interpolated_gradient(field: &VectorField, p: Vec3, offset_from_index: &Mat3) -> Mat3 {
+    let grid = field.grid();
+    let c = grid.point_to_index(p);
+    if !grid.contains_continuous_index(c) {
+        return [[0.0; 3]; 3];
+    }
+    let size = grid.size();
+    let mut by_index: Mat3 = [[0.0; 3]; 3];
+    for a in 0..3 {
+        let lo = (c[a] - 0.5).max(0.0);
+        let hi = (c[a] + 0.5).min(size[a] as f64 - 1.0);
+        if hi <= lo {
+            continue;
+        }
+        let mut cl = c;
+        let mut ch = c;
+        cl[a] = lo;
+        ch[a] = hi;
+        let (ul, uh) = (field.interpolate_index(cl), field.interpolate_index(ch));
+        for comp in 0..3 {
+            by_index[comp][a] = (uh[comp] - ul[comp]) / (hi - lo);
+        }
+    }
+    mat3_mul(&by_index, offset_from_index)
+}
+
 fn max_of(values: &[f64]) -> f64 {
     values.par_iter().copied().reduce(|| 0.0, f64::max)
 }
@@ -116,8 +153,9 @@ fn max_of(values: &[f64]) -> f64 {
 /// `None`): ITK's fixed-point update of `InvertDisplacementFieldImageFilter`, but with errors in
 /// millimetres, no zeroed boundary and a stop on the largest residual alone (the mean is not a
 /// stopping rule). Then, unless switched off, one Newton step `v ← v − (I + ∇u(y + v))⁻¹ r(y)` at
-/// every voxel still above `max_residual_mm`, kept only where it lowers the residual (`∇u` by
-/// central differences of the linearly interpolated field, half the smallest spacing apart).
+/// every voxel still above `max_residual_mm`, kept only where it lowers the residual (`∇u` from
+/// differences of the linearly interpolated field half a voxel apart in index space). Fails for a
+/// field or initial estimate with values that are not finite.
 ///
 /// [`crate::field_ops::invert_displacement_field`] stays ITK's filter as SyN runs it.
 pub fn invert_field(
@@ -136,6 +174,10 @@ pub fn invert_field(
             ));
         }
     }
+    check_finite(field, "invert field")?;
+    if let Some(init) = initial {
+        check_finite(init, "invert field")?;
+    }
     let grid = *field.grid();
     let mut inverse = match initial {
         Some(init) if init.grid() != &grid => {
@@ -150,7 +192,7 @@ pub fn invert_field(
         let residual = compose_displacement_fields(field, &inverse)?;
         let norms: Vec<f64> = residual.data().par_iter().map(|e| norm(*e)).collect();
         let max = max_of(&norms);
-        if max <= tolerance || iterations >= options.max_iterations {
+        if max < tolerance || iterations >= options.max_iterations {
             break (residual, norms, max);
         }
         let epsilon = if iterations == 0 { 0.75 } else { 0.5 };
@@ -168,11 +210,11 @@ pub fn invert_field(
             });
         iterations += 1;
     };
-    let converged = max <= tolerance;
+    let converged = max < tolerance;
     let (mut newton_voxels, mut newton_improved) = (0usize, 0usize);
     if options.newton_polish && !converged {
-        let spacing = grid.spacing();
-        let delta = 0.5 * spacing[0].min(spacing[1]).min(spacing[2]);
+        let offset_from_index = mat3_inverse(&index_to_offset(&grid))
+            .ok_or_else(|| invalid("invert field", "singular grid direction"))?;
         let u = |p: Vec3| field.interpolate(p).unwrap_or([0.0; 3]);
         let outcome: Vec<(bool, bool)> = inverse
             .data_mut()
@@ -187,16 +229,9 @@ pub fn invert_field(
                 let [i, j, k] = grid.ijk(idx);
                 let y = grid.index_to_point([i as f64, j as f64, k as f64]);
                 let p = [y[0] + v[0], y[1] + v[1], y[2] + v[2]];
-                let mut m: Mat3 = [[1.0, 0.0, 0.0], [0.0, 1.0, 0.0], [0.0, 0.0, 1.0]];
-                for a in 0..3 {
-                    let mut hi = p;
-                    let mut lo = p;
-                    hi[a] += delta;
-                    lo[a] -= delta;
-                    let (uh, ul) = (u(hi), u(lo));
-                    for c in 0..3 {
-                        m[c][a] += (uh[c] - ul[c]) / (2.0 * delta);
-                    }
+                let mut m = interpolated_gradient(field, p, &offset_from_index);
+                for (q, row) in m.iter_mut().enumerate() {
+                    row[q] += 1.0;
                 }
                 let Some(inv) = mat3_inverse(&m) else {
                     return (true, false);
@@ -274,8 +309,10 @@ fn index_to_offset(grid: &Grid) -> Mat3 {
 }
 
 /// `det(I + ∇u)` at every voxel of `field`, with `∇u` in physical coordinates from central
-/// differences (one-sided on the faces; an axis of one voxel contributes no derivative).
+/// differences (one-sided on the faces; an axis of one voxel contributes no derivative). Fails
+/// for a field with values that are not finite.
 pub fn jacobian_determinant(field: &VectorField) -> Result<Volume<f64>> {
+    check_finite(field, "jacobian")?;
     let grid = *field.grid();
     let offset_from_index = mat3_inverse(&index_to_offset(&grid))
         .ok_or_else(|| invalid("jacobian", "singular grid direction"))?;

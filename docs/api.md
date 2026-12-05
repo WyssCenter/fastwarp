@@ -369,11 +369,13 @@ use fastwarp_reg::dense_field::{compose_field, invert_field, jacobian_stats, Inv
 use fastwarp_reg::field_ops::VectorField;
 use fastwarp_reg::transform::{write_transform_file, TransformElem};
 
-let forward = VectorField::from_displacement_field(&compose_field(&chain, &grid)?);
-let (inverse, report) = invert_field(&forward, None, &InversionOptions::default())?;
-let stats = jacobian_stats(&forward, Some(&brain_mask))?;
-chain.push(TransformElem::DisplacementField(inverse.to_displacement_field()?));
-write_transform_file(Path::new("refined.h5"), &chain)?;
+let correction = VectorField::from_displacement_field(&compose_field(&correction_chain, &grid)?);
+let (inverse, report) = invert_field(&correction, None, &InversionOptions::default())?;
+let stats = jacobian_stats(&correction, Some(&brain_mask))?;
+forward.push(TransformElem::DisplacementField(correction.to_displacement_field()?));
+backward.prepend(TransformElem::DisplacementField(inverse.to_displacement_field()?));
+write_transform_file(Path::new("forward.h5"), &forward)?;
+write_transform_file(Path::new("backward.h5"), &backward)?;
 ```
 
 - `compose_field(chain, reference)`: `T(x) − x` at every voxel of `reference`, as
@@ -381,7 +383,7 @@ write_transform_file(Path::new("refined.h5"), &chain)?;
 - `invert_field(field, initial, options)`: the inverse `v` of `x ↦ x + u(x)`. The update is the
   fixed-point step of ITK's `InvertDisplacementFieldImageFilter`, but the residual
   `‖v(y) + u(y + v(y))‖` is measured in millimetres, the iteration stops when the largest residual
-  is at most `max_residual_mm` (default 0.01 mm) or after `max_iterations` (default 200), the mean
+  is below `max_residual_mm` (default 0.01 mm) or after `max_iterations` (default 200), the mean
   residual is not a stopping rule, and the boundary is not set to zero. Voxels still above the
   tolerance then get one Newton step, kept where it lowers their residual. `InversionReport`
   gives the iterations, whether the tolerance was reached, the Newton counts, the mean and largest
@@ -390,13 +392,14 @@ write_transform_file(Path::new("refined.h5"), &chain)?;
   `u` counts as zero, so such voxels show up in the residual.
   `fastwarp_reg::field_ops::invert_displacement_field` is unchanged: the filter as SyN runs it.
 - `jacobian_determinant(field)`: `det(I + ∇u)` at every voxel, with central differences in
-  physical coordinates (one-sided on the faces).
+  physical coordinates (one-sided on the faces). The inversion and the Jacobian refuse a field with
+  values that are not finite.
 - `jacobian_stats(field, mask)`: the determinant's voxel count, minimum, maximum and mean over the
   voxels inside a mask (a mask on another grid is tested at each voxel centre), the voxels at or
   below 0 (folds) and below 0.2 (strong compression, folds included), and their volumes in mm³.
 - `TransformChain::prepend` adds an element that is applied last (`push` adds one that is applied
-  first). `write_transform_file` writes a chain by file extension: `.h5` for any chain, `.mat`
-  for affine transforms only, `.nii` / `.nii.gz` for exactly one displacement field.
+  first). `write_transform_file` writes a chain by file extension: `.h5` for any chain that
+  is not empty, `.mat` for affine transforms only, `.nii` / `.nii.gz` for exactly one displacement field.
 
 The tests are in `crates/fastwarp-reg/tests/dense_field.rs`: smooth fields on straight and oblique
 grids invert below 0.01 mm, a translation reports the voxels that leave the grid, the Newton step

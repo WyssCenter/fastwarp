@@ -146,6 +146,11 @@ fn inversion_refuses_bad_options_and_grids() {
     assert!(invert_field(&u, None, &bad).is_err());
     let other = VectorField::zeros(grid(6, 1.0, IDENTITY3));
     assert!(invert_field(&u, Some(&other), &InversionOptions::default()).is_err());
+    let mut broken = VectorField::zeros(g);
+    broken.data_mut()[7] = [f64::NAN, 0.0, 0.0];
+    assert!(invert_field(&broken, None, &InversionOptions::default()).is_err());
+    assert!(invert_field(&u, Some(&broken), &InversionOptions::default()).is_err());
+    assert!(jacobian_stats(&broken, None).is_err());
     let (v, report) = invert_field(&u, None, &InversionOptions::default()).unwrap();
     assert_eq!(report.iterations, 0);
     assert!(report.converged && report.max_residual_mm == 0.0);
@@ -208,6 +213,16 @@ fn a_synthetic_fold_is_found_and_measured() {
     let centre_mask = MaskVolume::new(coarse, vec![1.0; 64]).unwrap();
     let inside = jacobian_stats(&u, Some(&centre_mask)).unwrap();
     assert_eq!(inside.folded_voxels, stats.folded_voxels);
+    let tilted = Grid::new([41, 21, 21], [1.0; 3], [-20.0, -10.0, -10.0], oblique()).unwrap();
+    let tilted_field = VectorField::from_fn(tilted, |p| {
+        let w = (-(p[0] * p[0] + p[1] * p[1] + p[2] * p[2]) / 16.0).exp();
+        [-3.0 * p[0] * w, 0.0, 0.0]
+    });
+    let tilted_all = jacobian_stats(&tilted_field, None).unwrap();
+    let tilted_inside = jacobian_stats(&tilted_field, Some(&centre_mask)).unwrap();
+    assert!(tilted_all.folds());
+    assert_eq!(tilted_inside.folded_voxels, tilted_all.folded_voxels);
+    assert!(tilted_inside.voxels < tilted_all.voxels);
     let empty = MaskVolume::new(g, vec![0.0; g.num_voxels()]).unwrap();
     assert!(jacobian_stats(&u, Some(&empty)).is_err());
 }
@@ -238,6 +253,13 @@ fn chains_gain_elements_at_either_end_and_round_trip_through_files() {
     let h5 = dir.join("chain.h5");
     write_transform_file(&h5, &chain).unwrap();
     assert_eq!(read_transform_file(&h5).unwrap(), chain);
+    let raw = dir.join("field.nii");
+    write_transform_file(
+        &raw,
+        &TransformChain::from_queue(vec![TransformElem::DisplacementField(field.clone())]),
+    )
+    .unwrap();
+    assert_eq!(read_transform_file(&raw).unwrap().len(), 1);
     let nii = dir.join("field.nii.gz");
     let single = TransformChain::from_queue(vec![TransformElem::DisplacementField(field)]);
     write_transform_file(&nii, &single).unwrap();
