@@ -155,19 +155,19 @@ const LINUX_X86_64: Table = &[
 const TWO_CHANNEL_LINUX_X86_64: Table = &[
     (
         "golden_Composite.h5",
-        "10316015c8f78ffc868c2b39786418408ae191ee01d978dd01989a285e32de2d",
+        "ea774d26d859cb0b78cb1744a439e0176b73036fa4ed1e561d803f7dbadd12e5",
     ),
     (
         "golden_Composite.h5#numeric",
-        "3ff3c2cf2a1de12b3d0973086df42873d134940ce9b726715b165da6e98ddfd3",
+        "13da910ac2039f6ced01542a854f2bb4a0e63bee4be345048174c443bbdafcdc",
     ),
     (
         "golden_InverseComposite.h5",
-        "b1a82ec5499275fe53d98dd80ab9e3e0dffb80d3c94b90abbd7ddf6ee709621d",
+        "e01d103e9cd7cfcb204659b89c35a29a710439c5fde81135a8fbe31414833881",
     ),
     (
         "golden_InverseComposite.h5#numeric",
-        "fb6b1ec5f812cd6094fef61a2a58b2e3ea4024d62de9d0476506de264d390dee",
+        "5e6f0049bf05a3ec7586117882c69bf7d6f5afb0c7480936433b511ade3c825f",
     ),
     (
         "golden_0GenericAffine.mat",
@@ -175,15 +175,15 @@ const TWO_CHANNEL_LINUX_X86_64: Table = &[
     ),
     (
         "golden_1Warp.nii.gz",
-        "e0d7fd3fc5c2770908089b2418efd6919609aa5cf02f5c6265702b30d40a7b20",
+        "0e9bc2c6d857827e2e69f5c1809addc3559f3e9a3c8d1f1b543b8d759297cff7",
     ),
     (
         "golden_1InverseWarp.nii.gz",
-        "02c4d2e9fb7e63907e95211db39625dc561957d42072a0baa59d1ed2ae917b40",
+        "c953107eceff3f62883aac8efbf6166f540adc8e23cda788791f9fe3bc330d19",
     ),
     (
         "golden__Warped.nii.gz",
-        "8903ab79f520bdd3d164756f72c42683d96f13592f90a702b0f269bdc2e1961a",
+        "7a312e932122fcf08c37417c58466e152d5f83271d9d661659c4a5cb163630c1",
     ),
 ];
 
