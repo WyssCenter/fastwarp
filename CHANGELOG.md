@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- Fixed: on DirectX 12 with the FXC shader compiler (used when no `dxcompiler.dll` is found),
+  joint label fusion on the GPU lost the flag that sends a centre with an unreliable weight solve
+  to the CPU, so those centres got weights of 0 and could change labels. The flag is now written
+  as 1.0 instead of the bit pattern of the integer 1, which FXC flushed to zero as a denormal.
+
+- Fixed: the inversion of a SyN field could stop one step earlier or later on the GPU than on the
+  CPU when its first error equalled the 0.1 voxel tolerance, which happens by construction with the default
+  gradient step of 0.1; whether `f32` rounding put it just above decided the result, so masked
+  SyN differed from the CPU reference on some GPUs and shader compilers. An error now has to
+  exceed a tolerance by a relative margin of 1e-5 for the iteration to go on, on the CPU and the
+  GPU alike. For Rust callers, `InvertParams::TOLERANCE_MARGIN`, `InvertParams::max_error_limit`
+  and `InvertParams::mean_error_limit` are new.
+
 - Documentation: the recipes guide describes a research schedule for the masked affine stage of a
   brain-shift correction: shrink factors 4, 2, 1, smoothing 2, 1, 1 voxels and iterations
   `[250, 100, 0]`, with its `antsRegistration` arguments and the measured spread. It is a recipe
