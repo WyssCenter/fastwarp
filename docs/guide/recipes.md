@@ -210,6 +210,46 @@ stage and `-x [subcortical_mask,cavity_mask]` for the second; `fastwarp ants-reg
 exactly that (see [ANTs compatibility](ants.md)). As a JSON file for
 `fastwarp register --recipe`, write `false` for `False`.
 
+### A finer schedule for the affine stage inside a mask
+
+The affine stage of a subcortical refine samples only inside a small mask, so a coarse level
+leaves few samples for the 32-bin {term}`Mattes mutual information` histogram: with shrink
+factors of 12 and 8, a mask of about 42 ml leaves roughly 96 and 338 samples, and the optimiser
+follows noise. A research option is to run that stage with shrink factors 4, 2 and 1 instead,
+with a smoothing of 2, 1 and 1 voxels and iterations `[250, 100, 0]` (none on the last level). It is off unless you write it into the recipe, and it is not the schedule
+that `antsRegistration` runs in the usual refine recipes, so results do not match them
+command for command. The stage keeps the call's masks:
+
+```python
+fine_affine = {
+    "transform": "affine",
+    "iterations": [250, 100, 0],
+    "convergence_threshold": 1e-6,
+    "convergence_window": 10,
+    "shrink_factors": [4, 2, 1],
+    "smoothing_sigmas": [2, 1, 1],
+    "sigma_units": "vox",
+}
+recipe = {
+    "initial": "com",
+    "stages": [
+        {"transform": "rigid", "fixed_mask": False},
+        {"transform": "affine", "fixed_mask": False},
+        fine_affine,
+        {"transform": "syn", "fixed_mask": False},
+    ],
+}
+```
+
+As `antsRegistration` arguments the fine stage is
+`-t Affine[0.1] -m MI[fixed,moving,1,32,Regular,0.25] -c [250x100x0,1e-6,10] -f 4x2x1 -s 2x1x1vox`
+with the mask of the stage in `-x`.
+
+In one dataset of 11 post-operative CT scans, each registered repeatedly, the pooled 95th
+percentile of the spread between repeated runs fell from 1.63 to 0.59 mm with `antsRegistration`
+and from 1.42 to 0.68 mm with FastWarp, and 0 of 66 runs diverged against 12 of 154 with the
+usual schedule. This is one dataset and one mask; check it on yours before you rely on it.
+
 ## Winsorizing
 
 The key `"winsorize"` sets how the intensities are prepared before the stages run:
