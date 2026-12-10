@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Documentation: the recipes guide describes a research schedule for the masked affine stage of a
+  brain-shift correction: shrink factors 4, 2, 1, smoothing 2, 1, 1 voxels and iterations
+  `[250, 100, 0]`, with its `antsRegistration` arguments and the measured spread. It is a recipe
+  you write yourself; the defaults do not change.
+
 ## 0.3.0 (2026-12-07)
 
 - Changed: FastWarp needs NumPy 1.26 or later instead of 2.0, so it installs next to packages
