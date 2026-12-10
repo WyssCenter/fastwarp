@@ -12,9 +12,9 @@
   antsRegistration 2.6.5 catches the exception, drops the stage and goes on with the next one
   from the transform before it; FastWarp now does the same on the CPU and the GPU and warns
   (`... was dropped: level 3 of 5 (shrink factors 4x4x4): mattes: all samples map outside the
-  moving image buffer; ...`) instead of failing with that message. The `linear_stages` entries of the JSON summary and of
-  the Python result dictionaries have a new key `dropped`, and the stage's `metric` is `None`.
-  For Rust callers (breaking for struct literals), `LinearStageResult` has a new field `dropped`
+  moving image buffer; ...`) instead of failing with that message. The `linear_stages` entries
+  of the JSON summary, of the web results and of the Python result dictionaries have a new key
+  `dropped`, and the stage's `metric` is `None`. For Rust callers (breaking for struct literals), `LinearStageResult` has a new field `dropped`
   with the reason, `final_metric` is `None` for a dropped stage, and
   `fastwarp_reg::metric::mi::is_no_valid_sample` tells this error apart.
 
