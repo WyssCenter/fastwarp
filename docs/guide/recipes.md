@@ -251,6 +251,9 @@ As `antsRegistration` arguments the fine stage is
 `-t Affine[0.1] -m MI[fixed,moving,1,32,Regular,0.25] -c [250x100x0,1e-6,10] -f 4x2x1 -s 2x1x1vox`
 with the mask of the stage in `-x`.
 
+The fine affine stage uses a mask only when the call passes one (`fixed_mask=` of
+{func}`~fastwarp.register_syn`, or `--mask` of `fastwarp register`); the schedule assumes a small mask.
+
 In one dataset of 11 post-operative CT scans, each registered repeatedly, the pooled 95th
 percentile of the spread between repeated runs fell from 1.63 to 0.59 mm with `antsRegistration`
 and from 1.42 to 0.68 mm with FastWarp, and 0 of 66 runs diverged against 12 of 154 with the
