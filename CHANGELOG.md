@@ -6,6 +6,7 @@
   brain-shift correction: shrink factors 4, 2, 1, smoothing 2, 1, 1 voxels and iterations
   `[250, 100, 0]`, with its `antsRegistration` arguments and the measured spread. It is a recipe
   you write yourself; the defaults do not change.
+
 - Fixed: a Rigid or Affine stage no longer stops the whole registration when an evaluation of
   Mattes mutual information has no usable sample, for example when a line-search trial step of a
   diverging stage maps every sample point outside the moving image. ITK throws in that case and
@@ -17,6 +18,27 @@
   `dropped`, and the stage's `metric` is `None`. For Rust callers (breaking for struct literals), `LinearStageResult` has a new field `dropped`
   with the reason, `final_metric` is `None` for a dropped stage, and
   `fastwarp_reg::metric::mi::is_no_valid_sample` tells this error apart.
+
+- Documentation: the Accuracy benchmark page, now "Speed and accuracy against ANTs", starts with
+  a summary of the results per machine:
+  FastWarp 0.3.0 against ANTs 2.6.5 on 50 registrations with a 1 mm grid on an RTX 4090. No
+  accuracy metric differs significantly, and a registration takes 1.6 to 2.2 s against 125.5 to
+  219.0 s. Every measure is in an interactive table with filters and sorting, read from
+  `docs/_static/benchmarks/results.csv`. The page is much shorter, and the Performance page is
+  merged into it as "Time per step", without the earlier measurements on non-public data.
+
+- Added: the accuracy benchmark's `report` also writes `results_rows.csv`, one row per machine,
+  dataset and measure, ready to append to the documentation's results table.
+
+- Fixed: the accuracy benchmark's command to install the pinned PyPI wheel
+  (`uv pip install --no-config --require-hashes --no-deps --only-binary :all: -r
+  benchmarks/fastwarp-pypi.txt`) failed with uv 0.13.7 because the repository's
+  `constraint-dependencies` (`scipy>=1.15`) is not pinned; `--no-config` skips it and the
+  `exclude-newer` cutoff, and the hashes are still required.
+
+- Fixed: the accuracy benchmark's `summary.png` draws only the panels that have data.
+
+- Fixed: the accuracy benchmark records the CPU name and the physical core count on Windows.
 
 ## 0.3.0 (2026-12-07)
 

@@ -85,6 +85,20 @@ uv run --frozen --only-group docs sphinx-build -W --keep-going -b html docs docs
 Update the documentation in the same pull request when you change the Python API, an
 environment variable, the recipe, or an output file.
 
+### Benchmark results
+
+To publish the results of a machine, run the
+[benchmark](https://fastwarp.readthedocs.io/latest/benchmarks.html#running-it) from a release
+tag; `report` writes `<work>/results/cohort/results_rows.csv`. Then:
+
+1. Check that its header equals the first line of `docs/_static/benchmarks/results.csv`.
+2. Delete that machine's earlier rows from `docs/_static/benchmarks/results.csv`.
+3. Append the new rows with bash,
+   `tail -n +2 <work>/results/cohort/results_rows.csv >> docs/_static/benchmarks/results.csv`,
+   or Python; not with PowerShell 5.1, whose `>>` writes UTF-16.
+4. Check the CPU name: older records on Windows hold only a generic CPU identifier.
+5. Add the machine to the results and time-per-step tables of `docs/benchmarks.md`.
+
 ## Commits
 
 Use [Conventional Commits](https://www.conventionalcommits.org/) with a lowercase imperative
