@@ -2,8 +2,8 @@
 
 ## Unreleased
 
-- New: the recipes guide describes a research schedule for the affine stage inside a mask (a
-  subcortical refine): shrink factors 4, 2, 1, smoothing 2, 1, 1 voxels and iterations
+- Documentation: the recipes guide describes a research schedule for the masked affine stage of a
+  brain-shift correction: shrink factors 4, 2, 1, smoothing 2, 1, 1 voxels and iterations
   `[250, 100, 0]`, with its `antsRegistration` arguments and the measured spread. It is a recipe
   you write yourself; the defaults do not change.
 

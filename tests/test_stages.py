@@ -11,7 +11,7 @@ from pathlib import Path
 import fastwarp as g
 import numpy as np
 import pytest
-from test_register import SHIFT_MM, SPACING, needs_gpu, phantom
+from test_register import SHIFT_MM, SPACING, mask_of, needs_gpu, phantom
 
 LINEAR = {"iterations": [60, 30, 10], "shrink_factors": [4, 2, 1], "smoothing_sigmas": [2, 1, 0]}
 SYN = {"iterations": [20, 10], "shrink_factors": [2, 1], "smoothing_sigmas": [1, 0]}
@@ -264,8 +264,8 @@ FINE_AFFINE_RECIPE = {
         {"transform": "rigid", "fixed_mask": False},
         {"transform": "affine", "fixed_mask": False},
         FINE_AFFINE,
-        {"transform": "syn", "fixed_mask": False},
     ],
+    "histogram_matching": True,
 }
 
 
@@ -280,15 +280,25 @@ def test_the_fine_affine_schedule_of_the_recipes_guide_is_accepted(tmp_path, mon
 
 @needs_gpu
 def test_the_fine_affine_schedule_is_reported_as_written(tmp_path):
-    recipe = {"initial": "com", "stages": [FINE_AFFINE]}
+    fixed = phantom()
     info = g.register_syn(
-        phantom(), phantom(SHIFT_MM), tmp_path / "x_", iso_mm=SPACING, recipe=recipe
+        fixed,
+        phantom(SHIFT_MM),
+        tmp_path / "x_",
+        iso_mm=SPACING,
+        recipe=FINE_AFFINE_RECIPE,
+        fixed_mask=mask_of(fixed, 3.0),
     )
-    stage = info["recipe"]["stages"][0]
+    stage = info["recipe"]["stages"][-1]
     assert stage["iterations"] == [250, 100, 0]
     assert stage["shrink_factors"] == [4, 2, 1]
     assert stage["smoothing_sigmas"] == [2, 1, 1]
+    assert info["recipe"]["histogram_matching"] is True
     assert not info["deformable"]
+    last = info["linear_stages"][-1]
+    assert last["iterations"][-1] == 0
+    assert last["metric"] is None
+    np.testing.assert_allclose(info["affine_parameters"][9:], SHIFT_MM, atol=0.5)
 
 
 def test_none_keeps_the_default_start_and_stages(tmp_path, monkeypatch):

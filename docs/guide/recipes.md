@@ -210,15 +210,21 @@ stage and `-x [subcortical_mask,cavity_mask]` for the second; `fastwarp ants-reg
 exactly that (see [ANTs compatibility](ants.md)). As a JSON file for
 `fastwarp register --recipe`, write `false` for `False`.
 
-### A finer schedule for the affine stage inside a mask
+### A finer schedule for the affine refine of a brain-shift correction
 
-The affine stage of a subcortical refine samples only inside a small mask, so a coarse level
-leaves few samples for the 32-bin {term}`Mattes mutual information` histogram: with shrink
-factors of 12 and 8, a mask of about 42 ml leaves roughly 96 and 338 samples, and the optimiser
-follows noise. A research option is to run that stage with shrink factors 4, 2 and 1 instead,
-with a smoothing of 2, 1 and 1 voxels and iterations `[250, 100, 0]` (none on the last level). It is off unless you write it into the recipe, and it is not the schedule
-that `antsRegistration` runs in the usual refine recipes, so results do not match them
-command for command. The stage keeps the call's masks:
+This is not the second SyN stage above. A brain-shift correction registers a post-operative scan
+to the pre-operative one with rigid and affine stages only, the last affine stage inside a small
+mask around the target region (about 42 ml). Its schedule, as `antsRegistration` runs it for a
+fixed box with an axis above 256 voxels, is iterations `[1000, 500, 250, 100, 0]`, shrink
+factors `12x8x4x2x1` and smoothing `4x3x2x1x1vox`. The coarse levels leave a few hundred
+samples at most for the 32-bin {term}`Mattes mutual information` histogram, and the optimiser
+follows noise. (With no axis above 256 voxels, Lead-DBS uses shrink factors `8x4x2x2x1` and
+smoothing `3x2x1x0x0vox` instead; the schedule below was measured on the large-box case only.)
+
+A research option is to run the masked affine stage with shrink factors 4, 2 and 1, smoothing 2,
+1 and 1 voxels and iterations `[250, 100, 0]` (none on the last level). It is off unless you
+write it into the recipe, and it is not the schedule that `antsRegistration` runs in the usual
+refine recipes, so results do not match them command for command:
 
 ```python
 fine_affine = {
@@ -236,8 +242,8 @@ recipe = {
         {"transform": "rigid", "fixed_mask": False},
         {"transform": "affine", "fixed_mask": False},
         fine_affine,
-        {"transform": "syn", "fixed_mask": False},
     ],
+    "histogram_matching": True,
 }
 ```
 
@@ -287,7 +293,7 @@ samples on a regular grid. They have the same fields and the same defaults.
 | Field | Type | Default | Meaning and limits |
 | --- | --- | --- | --- |
 | `gradient_step` | `float` | `0.1` | Largest step of an iteration, in millimetres. Greater than 0. |
-| `iterations` | `list[int]` | `[1000, 500, 250, 100]` | Maximum iterations per level. At least one level. |
+| `iterations` | `list[int]` | `[1000, 500, 250, 100]` | Maximum iterations per level; a level may have 0, which skips it. At least one level. |
 | `convergence_threshold` | `float` | `1e-6` | A level stops early when the slope of a line fitted to the last `convergence_window` metric values falls below this. Finite. |
 | `convergence_window` | `int` | `10` | Number of iterations the convergence test looks at. At least 2. |
 | `shrink_factors` | `list[int]` | `[8, 4, 2, 1]` | Downsampling factor of the images per level. At least 1. |
