@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Fixed: N4 bias correction could leave the brightest voxel out of the histogram of its
+  sharpening step when rounding put its bin index just above the last bin, a rule copied from ITK.
+  Whether it counted then depended on `f64` or `f32` rounding, so the GPU and the CPU differed by
+  up to about 1e-4 of the intensity range and the GPU-against-CPU N4 test failed on some GPUs.
+  That voxel now always counts fully in the last bin; the GPU now stays within about 2e-6 of the
+  CPU. N4 output changes slightly.
+
 - Fixed: on DirectX 12 with the FXC shader compiler (used when no `dxcompiler.dll` is found),
   joint label fusion on the GPU lost the flag that sends a centre with an unreliable weight solve
   to the CPU, so those centres got weights of 0 and could change labels. The flag is now written
