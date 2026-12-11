@@ -19,8 +19,9 @@ in `benchmarks/accuracy/` of the repository, and anyone can [run it](#running-it
   totals it is 69.3–98.3× (RTX 4090), 85.3–110.1× (RTX PRO 6000) and 90.8–123.2× (Arc 140V).
 - Accuracy: Wilcoxon signed-rank (smallest p 0.084 on the RTX 4090, 0.083 on the RTX PRO 6000,
   0.177 on the Arc 140V) and 95 % bootstrap CIs of the mean differences of the group-mean Dice
-  and of HD95, ASSD and mean landmark error. On the RTX PRO 6000 the CI of the mean landmark
-  error lies just above zero (0.0008 to 0.0088 mm; FastWarp 1.749 mm, ANTs 1.745 mm).
+  and of HD95, ASSD and mean landmark error. On the RTX PRO 6000 the CIs of the mean and the
+  median landmark error lie just above zero (0.0008 to 0.0088 mm and 0.0019 to 0.0173 mm;
+  mean landmark error FastWarp 1.749 mm, ANTs 1.745 mm).
 - A machine measured without ANTs leaves the ANTs columns empty.
 
 Per dataset on the RTX 4090 machine, means over pairs (Dice: mean over the structures of a
@@ -39,8 +40,8 @@ differs from the first (0.25–0.34 and 0.18–0.33 mm). On the Arc 140V they di
 0.06–0.20 mm: two 7 T pairs differ by 0.52 and 1.08 mm RMS there, with a Dice of 0.985 and 0.992
 between the label maps the two engines warp, and the 7 T mean Dice still equals ANTs' (0.732).
 Per structure, the mean Dice differs by up to 0.0008 (GPi_R) on the RTX 4090, 0.0012 (RN_L) on
-the RTX PRO 6000 and 0.0018 (STN_L) on the Arc 140V. The speed-up depends on the GPU, the CPU and the
-ANTs build ([time per step](#time-per-step)).
+the RTX PRO 6000 and 0.0018 (STN_L) on the Arc 140V. The speed-up depends on the GPU, the CPU
+and the ANTs build ([time per step](#time-per-step)).
 
 :::{dropdown} Run details: RTX 4090 machine
 - 2026-12-10; Windows 11 Pro, Intel Core i9-13900K (24 cores, 32 threads), 64 GB RAM, NVIDIA
@@ -56,15 +57,16 @@ ANTs build ([time per step](#time-per-step)).
 
 :::{dropdown} Run details: RTX PRO 6000 machine
 - 2026-12-10 to 2026-12-11; GPU node of a SLURM cluster, a KVM virtual machine: Ubuntu 24.04.5
-  LTS (Linux 6.8.0), AMD EPYC Milan (24 virtual cores, one thread each), 181 GB RAM, NVIDIA RTX
+  LTS (Linux 6.8.0), AMD EPYC Milan (24 virtual cores, one thread each), 181 GiB RAM, NVIDIA RTX
   PRO 6000 Blackwell Server Edition 96 GB, driver 580.196.07, Vulkan; the job held the GPU and
-  all 24 cores. Core counts, RAM and driver version are from the node (`lscpu`, `free`,
-  `nvidia-smi`), not from the records.
+  all 24 cores. OS, core counts, RAM and driver version are from the node
+  (`/etc/os-release`, `lscpu`, `free`, `nvidia-smi`), not from the records.
 - fastwarp 0.3.0, the PyPI wheel checked against `benchmarks/fastwarp-pypi.txt`; ANTsPy 0.6.3;
   Python 3.12.3, as the cluster has no Python 3.13, with the other packages from the hashed
-  export of the `benchmark` group; benchmark commit 4510559, whose benchmark code differs from
-  7696f38 only in that `report` writes `results_rows.csv` and `run` records the CPU name; the
-  commands of [Running it](#running-it) with the default pairs.
+  export of the `benchmark` group; benchmark commit 4510559, later than 7696f38 of the RTX 4090
+  run: the registration, evaluation and timing code is the same, and `report` also writes
+  `results_rows.csv` and names the rigid + affine row as in the detailed results; the commands
+  of [Running it](#running-it) with the default pairs.
 - ANTs 2.6.5, reporting `2.6.5-gfdce4d2`:
   [`ants-2.6.5-ubuntu-24.04-X64-gcc.zip`](https://github.com/ANTsX/ANTs/releases/download/v2.6.5/ants-2.6.5-ubuntu-24.04-X64-gcc.zip),
   SHA-256 `9f6a2c8881d6c94ea17171c0502e55cb898ad9afd50e4e23fde9a8c0997aa04b`.
@@ -314,13 +316,14 @@ $B report --work $HOME/fastwarp-bench/work
   their CSVs under `<work>/results/<recipe>/`; `multimodal` writes `<work>/results/multimodal/`.
 - `report` also writes `results_rows.csv`, the rows of the [detailed results](#detailed-results).
 
-On the RTX 4090 machine `run` and `run --engine ants_repeat` took about 2.3 h each, on the
-RTX PRO 6000 machine about 3.9 h each, nearly all ANTs; the other steps about 30 min. Without `ants_repeat` there is no ANTs vs ANTs agreement,
-and the run takes about half as long. Run on a machine that does nothing else, without
-`--threads`. Disk: 1.6 GB of data, 4.5 GB at the peak (the 7 T archive is deleted after
-extraction unless `--keep-archives`), about 60 MB of transforms per pair; `post` writes about 1
-GB per 7 T pair and deletes it. RAM: about 4 GB; a pair that does not fit the GPU
-(`fastwarp.fits_gpu`) is skipped.
+On the RTX 4090 machine `run` and `run --engine ants_repeat` took about 2.3 h each and the
+other steps about 30 min; on the RTX PRO 6000 machine 3.9 and 3.8 h and about 50 min; on the
+Arc 140V laptop `run` took 10.3 h and the other steps about 50 min. Nearly all of it is ANTs.
+Without `ants_repeat` there is no ANTs vs ANTs agreement, and the run takes about half as
+long. Run on a machine that does nothing else, without `--threads`. Disk: 1.6 GB of data,
+4.5 GB at the peak (the 7 T archive is deleted after extraction unless `--keep-archives`),
+about 60 MB of transforms per pair; `post` writes about 1 GB per 7 T pair and deletes it. RAM:
+about 4 GB; a pair that does not fit the GPU (`fastwarp.fits_gpu`) is skipped.
 
 ## Method details
 

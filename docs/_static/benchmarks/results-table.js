@@ -88,6 +88,8 @@
   function shortMachine(r) {
     const gpu = r.gpu
       .replace(/\((R|TM)\)/g, "")
+      .replace(/\s*\(\d+\s*GB\)$/, "")
+      .replace(/\s+GPU$/, "")
       .replace(/^(NVIDIA|AMD|Intel|Apple)\s+/, "")
       .replace(/^GeForce\s+/, "");
     const cpu = r.cpu

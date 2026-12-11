@@ -4,7 +4,9 @@
 
 - Documentation: the benchmark page adds two more machines, a Linux GPU node with an NVIDIA RTX
   PRO 6000 Blackwell Server Edition and a Windows laptop with an Intel Arc 140V integrated GPU,
-  both FastWarp 0.3.0 against ANTs 2.6.5, to its tables, run details and detailed results.
+  both FastWarp 0.3.0 against ANTs 2.6.5, to its tables, run details and detailed results. The
+  detailed results table shortens GPU names: it drops (R), (TM), a memory size such as (16GB)
+  and a trailing GPU.
 
 - Fixed: N4 bias correction could leave the brightest voxel out of the histogram of its
   sharpening step when rounding put its bin index just above the last bin, a rule copied from ITK.
