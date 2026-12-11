@@ -109,11 +109,11 @@ const TWO_CHANNEL_WINDOWS_X86_64: Table = &[
 const N4_WINDOWS_X86_64: Table = &[
     (
         "n4_corrected",
-        "7acbc933060c1b53e933e52a2ba7a8793719fc253bbaeac96c78bb9f98cc0f16",
+        "99afcf58051807394b3921ff6c34c0470eec2166ea4ebb401956d49cb7355c91",
     ),
     (
         "n4_bias_field",
-        "0f1132685717a425e8077f4e340a2e85525bbfd0bff801a7ae8b9caf126ea5f2",
+        "17e22296bdac25fc548fc00cc55f348994a01c47e0499e06aa44c08484c35faf",
     ),
 ];
 
