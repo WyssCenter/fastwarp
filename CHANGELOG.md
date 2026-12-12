@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.3.1 (2026-12-12)
+
 - Fixed: a Rigid or Affine stage no longer stops the whole registration when an evaluation of
   Mattes mutual information has no usable sample, for example when a line-search trial step of a
   diverging stage maps every sample point outside the moving image. ITK throws in that case and
