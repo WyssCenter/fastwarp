@@ -111,9 +111,9 @@ subject, for example `fix: reject a mask with a different grid` or
 - New behaviour comes with tests. A bug fix comes with a regression test that fails without
   the fix.
 - Add an entry under `## Unreleased` in `CHANGELOG.md` for any change a user can see.
-- CI must pass: lint, the Rust tests and the Python tests (`ci.yml`), and the documentation
-  build (`docs.yml`) when the change touches the documentation. `full.yml` runs on non-draft
-  pull requests.
+- CI must pass: lint, the wasm32 build check, the Rust tests, the Python tests and the installer
+  scripts (`ci.yml`), and the documentation build (`docs.yml`) when the change touches the
+  documentation. `full.yml` runs on non-draft pull requests.
 - Every file keeps an SPDX header (`Apache-2.0`); data and binaries are covered by `REUSE.toml`.
 
 ## Code ported from ANTs or ITK

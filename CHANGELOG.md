@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Documentation: corrections found in an audit of the documentation against the code. The CPU
+  engine now appears wherever the GPU was named as required (README, installation, the
+  normalization, linear, label-fusion and ANTs guides, and the Python docstrings), with the
+  `engine`, `linear_check` and CPU-engine result keys. `antsApplyTransforms --compose` is
+  replaced by the real option, `-o [field.nii.gz,1]`. The command-line page, the error page,
+  the testing page, the environment page, the GPU table and the glossary are corrected or
+  completed (for example the `fits` JSON keys, the `-r` and `-t` file types, `--compression-level`,
+  exit status 6, `UnsupportedArgument`, `FASTWARP_BIN` and the wasm and installer CI jobs).
+  `fastwarp ants-registration` now also names `.h5` among the start files it takes in its
+  refusal text.
+
 - Documentation: the benchmark page adds two more machines, a Linux GPU node with an NVIDIA RTX
   PRO 6000 Blackwell Server Edition and a Windows laptop with an Intel Arc 140V integrated GPU,
   both FastWarp 0.3.0 against ANTs 2.6.5, to its tables, run details and detailed results. The
@@ -9,7 +20,8 @@
   and a trailing GPU. The Arc 140V results now include the second ANTs run, so that machine also
   has ANTs vs ANTs agreement rows; its SNSX rows come from a second run of that dataset.
 
-- Fixed: N4 bias correction could leave the brightest voxel out of the histogram of its
+- Fixed: N4 bias correction of the Rust API (`fastwarp_reg::n4` and `fastwarp_gpu::GpuN4`) could
+  leave the brightest voxel out of the histogram of its
   sharpening step when rounding put its bin index just above the last bin, a rule copied from ITK.
   Whether it counted then depended on `f64` or `f32` rounding, so the GPU and the CPU differed by
   up to about 1e-4 of the intensity range and the GPU-against-CPU N4 test failed on some GPUs.
