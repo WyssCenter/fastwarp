@@ -386,8 +386,8 @@ Both engines' outputs go through the same ANTsPy calls:
   `nearestNeighbor` (7 T masks one by one); only structures in the fixed reference are scored,
   a lost structure gets Dice 0 (`missing_<group>` in `pairs.csv`), a group's value is the mean
   over its structures;
-- the forward composite becomes one displacement field (`antsApplyTransforms --compose`); a fixed
-  landmark *p* moves to *p* + *u*(*p*) with trilinear interpolation, as in
+- the forward composite becomes one displacement field (`antsApplyTransforms -o [field.nii.gz,1]`);
+  a fixed landmark *p* moves to *p* + *u*(*p*) with trilinear interpolation, as in
   `antsApplyTransformsToPoints` (`.fcsv` RAS converted to LPS); landmark files must share all
   labels;
 - the Jacobian determinant uses central differences in physical units; surface distances use

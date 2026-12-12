@@ -28,6 +28,7 @@ FastWarp has run on these GPUs:
 | GPU | System | Graphics API | Source |
 | --- | --- | --- | --- |
 | NVIDIA GeForce RTX 4090 | Windows 11 | Vulkan | [Benchmark](../benchmarks.md#results) |
+| NVIDIA RTX PRO 6000 Blackwell Server Edition | Ubuntu 24.04 | Vulkan | [Benchmark](../benchmarks.md#results) |
 | NVIDIA RTX A4000 | Linux | Vulkan | run by hand |
 | Apple M5 Pro | macOS (MacBook Pro) | Metal | run by hand |
 | Intel Lunar Lake, integrated | Linux (laptop) | Vulkan | run by hand |
