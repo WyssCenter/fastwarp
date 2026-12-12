@@ -10,13 +10,13 @@ in `benchmarks/accuracy/` of the repository, and anyone can [run it](#running-it
 | --- | --- | --- | --- | --- | --- |
 | RTX 4090 (Vulkan) / Core i9-13900K / Windows 11 | 0.3.0 / 2.6.5 | 1.6–2.2 s | 125.5–219.0 s | 70.6–100.0× | 95 % CIs within ±0.0005 Dice and ±0.007 mm |
 | RTX PRO 6000 Blackwell Server (Vulkan) / EPYC Milan, 24 virtual cores / Ubuntu 24.04 | 0.3.0 / 2.6.5 | 2.0–3.3 s | 195.6–369.6 s | 85.8–112.1× | 95 % CIs within ±0.0007 Dice and ±0.009 mm |
-| Arc 140V (Vulkan) / Core Ultra 7 268V / Windows 11 | 0.3.0 / 2.6.5 | 5.2–8.4 s | 521.3–1009.7 s | 89.3–120.3× | 95 % CIs within ±0.0007 Dice and ±0.007 mm |
+| Arc 140V (Vulkan) / Core Ultra 7 268V / Windows 11 | 0.3.0 / 2.6.5 | 5.2–8.8 s | 521.3–936.3 s | 89.3–107.5× | 95 % CIs within ±0.0007 Dice and ±0.007 mm |
 
 - Registration: median wall time, range over the three datasets; recipe `cohort`, 1 mm grid, 50
   registrations, all cores. FastWarp's wall time is the `register_syn` call with the images
   already read; ANTs' is the whole `antsRegistration` process with its start, reading and
   writing. ANTs / FastWarp is the median per-pair ratio of these wall times; of the engines' own
-  totals it is 69.3–98.3× (RTX 4090), 85.3–110.1× (RTX PRO 6000) and 90.8–123.2× (Arc 140V).
+  totals it is 69.3–98.3× (RTX 4090), 85.3–110.1× (RTX PRO 6000) and 90.8–109.5× (Arc 140V).
 - Accuracy: Wilcoxon signed-rank (smallest p 0.084 on the RTX 4090, 0.083 on the RTX PRO 6000,
   0.177 on the Arc 140V) and 95 % bootstrap CIs of the mean differences of the group-mean Dice
   and of HD95, ASSD and mean landmark error. On the RTX PRO 6000 the CIs of the mean and the
@@ -37,8 +37,9 @@ group; the other machines are in the [detailed results](#detailed-results)):
 FastWarp's displacement fields differ from ANTs' by 0.07–0.13 mm RMS on the RTX 4090 and
 0.06–0.13 mm on the RTX PRO 6000 (mean over pairs), less than a second ANTs run with another seed
 differs from the first (0.25–0.34 and 0.18–0.33 mm). On the Arc 140V they differ by
-0.06–0.20 mm: two 7 T pairs differ by 0.52 and 1.08 mm RMS there, with a Dice of 0.985 and 0.992
-between the label maps the two engines warp, and the 7 T mean Dice still equals ANTs' (0.732).
+0.06–0.20 mm, also less than a second ANTs run differs from the first there (0.20–0.33 mm). On
+the Arc 140V, two 7 T pairs differ by 0.52 and 1.08 mm RMS, with a Dice of 0.985 and 0.992 between the label maps the two engines
+warp, and the 7 T mean Dice still equals ANTs' (0.732).
 Per structure, the mean Dice differs by up to 0.0008 (GPi_R) on the RTX 4090, 0.0012 (RN_L) on
 the RTX PRO 6000 and 0.0018 (STN_L) on the Arc 140V. The speed-up depends on the GPU, the CPU
 and the ANTs build ([time per step](#time-per-step)).
@@ -73,14 +74,15 @@ and the ANTs build ([time per step](#time-per-step)).
 :::
 
 :::{dropdown} Run details: Arc 140V machine
-- 2026-12-10 to 2026-12-11; laptop on mains power, Windows 11 Business (build 26300), Intel Core
+- 2026-12-10 to 2026-12-12; laptop on mains power, Windows 11 Business (build 26300), Intel Core
   Ultra 7 268V (8 cores, 8 threads), 32 GB RAM, Intel Arc 140V integrated GPU (shares the system
   memory), driver 32.0.101.9028, Vulkan; all cores, run overnight with the laptop otherwise
   unused. Core counts, RAM and driver version are from the machine, not from the records.
 - fastwarp 0.3.0, the PyPI wheel checked against `benchmarks/fastwarp-pypi.txt`; ANTsPy 0.6.3;
   Python 3.13; benchmark commit 4510559, as on the RTX PRO 6000 machine; the commands of
-  [Running it](#running-it) with the default pairs, except that `run --engine ants_repeat` was
-  stopped after 16 of 50 pairs, so this machine has no ANTs vs ANTs rows.
+  [Running it](#running-it) with the default pairs. The SNSX work folder was deleted after the
+  first `run`, so `run`, `linear` and `post` ran again for SNSX before `run --engine ants_repeat`;
+  the SNSX rows come from that second run.
 - ANTs 2.6.5, the same Windows release and SHA-256 as on the RTX 4090 machine.
 :::
 
@@ -104,12 +106,12 @@ T1w + T2w recipe is not timed. Registration wall time as defined above; method i
 | | | Rigid + affine, standalone fit (SNSX) | 1.80 | 14.55 | 7.9× |
 | | | Forward and inverse field ({func}`~fastwarp.compose_field`) | 0.27–1.05 | 0.42–1.62 | 1.5–1.7× |
 | | | Lanczos re-warp ({func}`~fastwarp.apply_transforms`) | 0.38–0.85 | 1.22–3.15 | 2.5–3.8× |
-| Arc 140V (Vulkan) / Core Ultra 7 268V / Windows 11 | 0.3.0 / 2.6.5 | Registration, wall time | 5.2–8.4 | 521.3–1009.7 | 89.3–120.3× |
-| | | SyN stage | 2.51–5.19 | 488.4–961.5 | 184.5–208.6× |
-| | | Linear stages | 2.32–2.75 | 20.4–32.8 | 9.3–13.1× |
-| | | Rigid + affine, standalone fit (SNSX) | 2.41 | 32.24 | 12.8× |
-| | | Forward and inverse field ({func}`~fastwarp.compose_field`) | 0.19–0.99 | 0.31–1.24 | 1.3–1.6× |
-| | | Lanczos re-warp ({func}`~fastwarp.apply_transforms`) | 0.38–1.01 | 2.67–8.17 | 5.4–7.9× |
+| Arc 140V (Vulkan) / Core Ultra 7 268V / Windows 11 | 0.3.0 / 2.6.5 | Registration, wall time | 5.2–8.8 | 521.3–936.3 | 89.3–107.5× |
+| | | SyN stage | 2.51–5.15 | 488.4–895.3 | 174.5–208.6× |
+| | | Linear stages | 2.32–3.02 | 20.4–28.4 | 8.8–9.5× |
+| | | Rigid + affine, standalone fit (SNSX) | 2.93 | 28.70 | 10.0× |
+| | | Forward and inverse field ({func}`~fastwarp.compose_field`) | 0.19–1.00 | 0.31–1.21 | 1.2–1.6× |
+| | | Lanczos re-warp ({func}`~fastwarp.apply_transforms`) | 0.38–1.01 | 2.67–8.17 | 5.2–7.9× |
 
 With ANTsPy 0.6.3's bundled ANTs (v2.5.1.post95), ANTs took about 1.5 times as long on the RTX
 4090 machine, so the speed-up was about 1.5 times larger. To time FastWarp on your own machine,
@@ -318,7 +320,8 @@ $B report --work $HOME/fastwarp-bench/work
 
 On the RTX 4090 machine `run` and `run --engine ants_repeat` took about 2.3 h each and the
 other steps about 30 min; on the RTX PRO 6000 machine 3.9 and 3.8 h and about 50 min; on the
-Arc 140V laptop `run` took 10.3 h and the other steps about 50 min. Nearly all of it is ANTs.
+Arc 140V laptop `run` and `run --engine ants_repeat` took about 10 h each and the other steps
+about 50 min. Nearly all of it is ANTs.
 Without `ants_repeat` there is no ANTs vs ANTs agreement, and the run takes about half as
 long. Run on a machine that does nothing else, without `--threads`. Disk: 1.6 GB of data,
 4.5 GB at the peak (the 7 T archive is deleted after extraction unless `--keep-archives`),

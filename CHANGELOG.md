@@ -6,7 +6,8 @@
   PRO 6000 Blackwell Server Edition and a Windows laptop with an Intel Arc 140V integrated GPU,
   both FastWarp 0.3.0 against ANTs 2.6.5, to its tables, run details and detailed results. The
   detailed results table shortens GPU names: it drops (R), (TM), a memory size such as (16GB)
-  and a trailing GPU.
+  and a trailing GPU. The Arc 140V results now include the second ANTs run, so that machine also
+  has ANTs vs ANTs agreement rows; its SNSX rows come from a second run of that dataset.
 
 - Fixed: N4 bias correction could leave the brightest voxel out of the histogram of its
   sharpening step when rounding put its bin index just above the last bin, a rule copied from ITK.
