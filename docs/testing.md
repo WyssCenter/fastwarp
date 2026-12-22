@@ -250,10 +250,13 @@ uv run --frozen --only-group docs sphinx-build -W --keep-going -b html docs docs
 uv run --frozen --only-group docs sphinx-build -b linkcheck docs docs/_build/linkcheck
 ```
 
-Use `--only-group docs`; `--group docs` would also build the project. Read the Docs builds with
-Python 3.13 and installs `docs/requirements.txt`, a hash-pinned export of the lockfile, and treats
-warnings as errors; `docs.yml` builds the same way on pull requests. Regenerate the file after
-any change to the `docs` group or `uv.lock`:
+Use `--only-group docs`; `--group docs` would also build the project. The group needs Python 3.13 or
+later, because the Sphinx versions for older Pythons do not allow docutils 0.23.1, which fixes two
+security advisories.
+
+Read the Docs builds with Python 3.13 and installs `docs/requirements.txt`, a hash-pinned export of
+the lockfile, and treats warnings as errors; `docs.yml` builds the same way on pull requests.
+Regenerate the file after any change to the `docs` group or `uv.lock`:
 
 ```bash
 uv export --frozen --only-group docs --no-emit-project --format requirements-txt -o docs/requirements.txt
