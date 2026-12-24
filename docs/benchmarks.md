@@ -217,9 +217,10 @@ primary sources on 2026-11-12; quotes are verbatim.
 - Ground truth: the 32 AFIDs fiducials (Lau et al. 2019) in `derivatives/afids_groundtruth`
   ("Placed each point within 3D Slicer, in subject space"), the mean of three placements; rater
   accuracy within 1–2 mm (Taha et al. 2023).
-- Template: MNI ICBM 2009c nonlinear asymmetric, 1 mm, from TemplateFlow
-  ([`tpl-MNI152NLin2009cAsym_res-01_T1w.nii.gz`](https://templateflow.s3.amazonaws.com/tpl-MNI152NLin2009cAsym/tpl-MNI152NLin2009cAsym_res-01_T1w.nii.gz),
-  [`..._desc-brain_mask.nii.gz`](https://templateflow.s3.amazonaws.com/tpl-MNI152NLin2009cAsym/tpl-MNI152NLin2009cAsym_res-01_desc-brain_mask.nii.gz)),
+- Template: MNI ICBM 2009c nonlinear asymmetric, 1 mm, from TemplateFlow, in the file versions of
+  November 2025 (TemplateFlow replaced the T1w on 2026-12-15 by one with other rounding)
+  ([`tpl-MNI152NLin2009cAsym_res-01_T1w.nii.gz`](https://templateflow.s3.amazonaws.com/tpl-MNI152NLin2009cAsym/tpl-MNI152NLin2009cAsym_res-01_T1w.nii.gz?versionId=TRRzRhgxEMxpNQDW_CZbInvRiTIUPlV5),
+  [`..._desc-brain_mask.nii.gz`](https://templateflow.s3.amazonaws.com/tpl-MNI152NLin2009cAsym/tpl-MNI152NLin2009cAsym_res-01_desc-brain_mask.nii.gz?versionId=XQ.H8wamCA.Jsnx6J4qdA.gMJbEXWP7i)),
   with the AFIDs of `tpl-MNI152NLin2009cAsym_res-01_desc-groundtruth_afids.fcsv` in
   <https://github.com/afids/tpl-MNI152NLin2009cAsym> (commit `a44e5a7`, placed on an image with
   the same MD5). Template licence: "Permission to use, copy, modify, and distribute this
