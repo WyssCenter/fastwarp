@@ -878,13 +878,13 @@
  "mni2009c": [
   {
    "path": "tpl-MNI152NLin2009cAsym_res-01_T1w.nii.gz",
-   "url": "https://templateflow.s3.amazonaws.com/tpl-MNI152NLin2009cAsym/tpl-MNI152NLin2009cAsym_res-01_T1w.nii.gz",
+   "url": "https://templateflow.s3.amazonaws.com/tpl-MNI152NLin2009cAsym/tpl-MNI152NLin2009cAsym_res-01_T1w.nii.gz?versionId=TRRzRhgxEMxpNQDW_CZbInvRiTIUPlV5",
    "size": 13685075,
    "sha256": "1f27aabea9f7183dc0c69dafa71e1787b921ca778d655d9c1bf302b273d5627a"
   },
   {
    "path": "tpl-MNI152NLin2009cAsym_res-01_desc-brain_mask.nii.gz",
-   "url": "https://templateflow.s3.amazonaws.com/tpl-MNI152NLin2009cAsym/tpl-MNI152NLin2009cAsym_res-01_desc-brain_mask.nii.gz",
+   "url": "https://templateflow.s3.amazonaws.com/tpl-MNI152NLin2009cAsym/tpl-MNI152NLin2009cAsym_res-01_desc-brain_mask.nii.gz?versionId=XQ.H8wamCA.Jsnx6J4qdA.gMJbEXWP7i",
    "size": 159538,
    "sha256": "e40bb1816736504d4c25abc243c1c8503df1d308f64c048318aa4b829e09a7ae"
   },

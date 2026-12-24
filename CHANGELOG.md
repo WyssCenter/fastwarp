@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fixed: `python -m benchmarks.accuracy fetch` stopped with a SHA-256 mismatch for SNSX, LHSCPD and
+  IXI since TemplateFlow replaced the MNI 2009c T1w image on 2026-12-15. The template is now
+  downloaded in the exact file version that the published results used.
+
 ## 0.3.1 (2026-12-12)
 
 - Fixed: a Rigid or Affine stage no longer stops the whole registration when an evaluation of
