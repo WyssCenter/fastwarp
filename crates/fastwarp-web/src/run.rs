@@ -12,6 +12,7 @@ use fastwarp_gpu::{
     plan_capacity_linear, plan_capacity_syn_stages, CapacityCaps, CapacityError, SynStageCapacity,
 };
 use fastwarp_reg::apply::{apply_chain, Interpolation};
+use fastwarp_reg::image_store::ImageStore;
 use fastwarp_reg::linear::LinearEngine;
 use fastwarp_reg::recipe::SynRecipe;
 use fastwarp_reg::register::LinearPlan;
@@ -26,7 +27,7 @@ use serde_json::{json, Value};
 use crate::options::{GridChoice, Options};
 use crate::progress::{Observed, Progress, Tracker};
 use crate::viewer::{quantize, Viewer};
-use crate::zip::ZipWriter;
+use crate::zip::{Archive, ZipWriter};
 
 const BEFORE_SLAB: usize = 16;
 
@@ -343,7 +344,7 @@ pub fn weigh_lost(e: RunError, grid: GridChoice, evidence: &LostEvidence) -> Run
 pub type PlanNote = Box<dyn Fn(&Value)>;
 
 /// What one run needs besides the device.
-pub struct Job {
+pub struct Job<A> {
     pub fixed: Vec<u8>,
     pub moving: Vec<u8>,
     pub options: Options,
@@ -357,6 +358,11 @@ pub struct Job {
     /// GPU memory (`registration_grid`, `fixed`, `moving`, `planned_gpu_bytes`), so that a
     /// failure later in the run can still report them.
     pub on_plan: Option<PlanNote>,
+    /// Where the prepared images wait between the levels; `None` keeps them in the program's
+    /// memory.
+    pub store: Option<Box<dyn ImageStore>>,
+    /// The empty archive the zip file is written into.
+    pub archive: A,
 }
 
 fn grid_json(g: &Grid) -> Value {
@@ -443,8 +449,8 @@ fn results_json(plan: &StagePlan, out: &StagesOutput) -> Value {
 
 /// What a finished run hands back: the zip archive, and the 8-bit copies for the result viewer.
 #[derive(Debug)]
-pub struct Finished {
-    pub archive: Vec<u8>,
+pub struct Finished<A> {
+    pub archive: A,
     pub viewer: Viewer,
 }
 
@@ -457,14 +463,14 @@ fn zip_err(e: std::io::Error) -> RunError {
 /// moving image on the fixed image's grid), `run.json` and `README.txt`, with the 8-bit copies of
 /// the images for the result viewer. `peak_gpu_bytes` is asked after the registration, for
 /// `run.json`.
-pub async fn run_job<B: Backend, E: LinearEngine>(
+pub async fn run_job<B: Backend, E: LinearEngine, A: Archive>(
     backend: &B,
     engine: &E,
-    job: Job,
+    job: Job<A>,
     cancel: &AtomicBool,
     report: &(dyn Fn(&Progress) + Sync),
     peak_gpu_bytes: &dyn Fn() -> Option<u64>,
-) -> Result<Finished, RunError> {
+) -> Result<Finished<A>, RunError> {
     let total = Stopwatch::start();
     let Job {
         fixed,
@@ -476,6 +482,8 @@ pub async fn run_job<B: Backend, E: LinearEngine>(
         adapter,
         zip_time,
         on_plan,
+        store,
+        archive,
     } = job;
     let grid_choice = options.grid;
     let tracker = Tracker::new(&plan, report);
@@ -521,6 +529,7 @@ pub async fn run_job<B: Backend, E: LinearEngine>(
         Some(grid_choice.mm()),
         &options_syn,
         false,
+        store.as_deref(),
     )
     .await
     .map_err(|e| classify(e, grid_choice))?;
@@ -569,7 +578,7 @@ pub async fn run_job<B: Backend, E: LinearEngine>(
     viewer_s += viewer_t.elapsed().as_secs_f64();
     tracker.phase("write");
     let t = Stopwatch::start();
-    let mut zip = ZipWriter::with_capacity(archive_capacity(&out, &fixed_grid));
+    let mut zip = ZipWriter::new(archive);
     if let Some([y, mo, d, h, mi, s]) = zip_time {
         zip.set_time(y, mo, d, h, mi, s);
     }
@@ -651,18 +660,6 @@ pub async fn run_job<B: Backend, E: LinearEngine>(
     Ok(Finished { archive, viewer })
 }
 
-fn archive_capacity(out: &StagesOutput, fixed: &Grid) -> usize {
-    let fields = if out.deformable {
-        out.grid.num_voxels().saturating_mul(2 * 3 * 4)
-    } else {
-        0
-    };
-    let raw = fields.saturating_add(fixed.num_voxels().saturating_mul(4));
-    raw.saturating_add(raw / 16)
-        .saturating_add(1 << 20)
-        .min(isize::MAX as usize)
-}
-
 struct Counted<W> {
     inner: W,
     bytes: u64,
@@ -742,7 +739,7 @@ mod tests {
         max_storage_buffer_binding_size: 1 << 27,
     };
 
-    fn job(plan: StagePlan, grid: GridChoice) -> Job {
+    fn job(plan: StagePlan, grid: GridChoice) -> Job<Vec<u8>> {
         Job {
             fixed: blob(32, 1.0, [0.0; 3]).to_nifti_bytes(true).unwrap(),
             moving: blob(32, 1.0, [3.0, -2.0, 1.0])
@@ -758,6 +755,8 @@ mod tests {
             adapter: json!({"name": "CPU reference"}),
             zip_time: Some([2026, 11, 22, 9, 30, 0]),
             on_plan: None,
+            store: None,
+            archive: Vec::new(),
         }
     }
 

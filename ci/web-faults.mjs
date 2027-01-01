@@ -187,6 +187,48 @@ const WORKER_PROBE = `new Promise((resolve) => {
   setTimeout(() => done("timeout"), 120000);
 })`;
 
+const AGAIN = `(async () => {
+  const table = Array.from({ length: 256 }, (_, n) => {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    return c >>> 0;
+  });
+  const crc32 = (bytes) => {
+    let c = 0xffffffff;
+    for (const b of bytes) c = table[(c ^ b) & 255] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  };
+  const entries = async () => {
+    const buffer = await (await fetch(document.getElementById("fw-download").href)).arrayBuffer();
+    const v = new DataView(buffer);
+    const out = [];
+    let p = 0;
+    while (v.getUint32(p, true) === 0x04034b50) {
+      const size = v.getUint32(p + 18, true);
+      const name = p + 30;
+      const start = name + v.getUint16(p + 26, true) + v.getUint16(p + 28, true);
+      const crc = crc32(new Uint8Array(buffer, start, size));
+      out.push({ name: new TextDecoder().decode(new Uint8Array(buffer, name, v.getUint16(p + 26, true))), size, crc, intact: crc === v.getUint32(p + 14, true) });
+      p = start + size;
+    }
+    return out;
+  };
+  const box = document.getElementById("fw-result");
+  const first = { memory: JSON.parse(box.textContent).wasm_memory_bytes, entries: await entries() };
+  let workers = 0;
+  window.Worker = class extends Worker {
+    constructor(...args) {
+      super(...args);
+      workers += 1;
+    }
+  };
+  box.dataset.status = "";
+  document.getElementById("fw-form").requestSubmit();
+  while (!["ok", "error", "cancelled"].includes(box.dataset.status)) await new Promise((ok) => setTimeout(ok, 500));
+  const second = { status: box.dataset.status, result: JSON.parse(box.textContent), entries: box.dataset.status === "ok" ? await entries() : [] };
+  return { first, second, workers };
+})()`;
+
 const OLD_MARKER = `localStorage.setItem("fastwarp-demo-unfinished", JSON.stringify({ started_utc: "2026-01-01T00:00Z", grid: "1mm", stage: { phase: "syn", level: 3, levels: 4 }, elapsed_s: 15, beat: Date.now() - 86400000, tab: "old" }))`;
 
 const STORAGE_KEYS = "JSON.stringify(Object.keys(localStorage).filter((k) => k.startsWith(\"fastwarp-demo\")))";
@@ -226,6 +268,7 @@ function gpuClean(r) {
 
 const GPU_BYTES_BESIDE_POOL = 24 * 2 ** 20;
 const GPU_BYTES_AFTER_RUN = 4 * 2 ** 20;
+const WASM_BYTES_AFTER_RUN = 320 * 2 ** 20;
 
 const CASES = [
   {
@@ -255,6 +298,28 @@ const CASES = [
       [Array.isArray(r.affine_parameters) && r.affine_parameters.every(Number.isFinite), "the affine parameters are finite"],
       ...gpuClean(r),
     ],
+  },
+  {
+    name: "again",
+    timeout: 420,
+    query: "autorun=sample&grid=2mm&plan=short",
+    result: "ok",
+    probe: AGAIN,
+    checks: (r, { first, second, workers }) => {
+      const images = (run) => JSON.stringify(run.entries.filter((e) => /\.(mat|gz)$/.test(e.name)).map((e) => [e.name, e.size, e.crc]));
+      return [
+        [second.status === "ok", `a second run in the same page ends well (got ${second.status})`],
+        [[first, second].every((run) => run.entries.length === 6 && run.entries.every((e) => e.intact)), "every file of the zip matches its checksum"],
+        [images(first) === images(second), "the second run writes the same files"],
+        [
+          [first.memory, second.result.wasm_memory_bytes].every((bytes) => bytes > 0 && bytes <= WASM_BYTES_AFTER_RUN),
+          `a run needs at most ${WASM_BYTES_AFTER_RUN} bytes of WebAssembly memory (got ${first.memory}, then ${second.result.wasm_memory_bytes})`,
+        ],
+        ...gpuClean(second.result),
+        [workers === 1, `the second run starts with a new worker and WebAssembly memory (got ${workers} new workers)`],
+        ...gpuClean(r),
+      ];
+    },
   },
   {
     name: "panic",
@@ -415,7 +480,7 @@ async function runResult(cdp, page, origin, c, timeout) {
   }
   let probe = null;
   if (c.probe) {
-    const r = await cdp.send("Runtime.evaluate", { expression: c.probe, awaitPromise: true, returnByValue: true }, session, 150000);
+    const r = await cdp.send("Runtime.evaluate", { expression: c.probe, awaitPromise: true, returnByValue: true }, session, Math.max(150, c.timeout ?? 0) * 1000);
     probe = r.result.value;
   }
   const failures = c.checks(state.json, probe).filter(([ok]) => !ok).map(([, what]) => what);

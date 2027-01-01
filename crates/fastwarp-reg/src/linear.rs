@@ -40,6 +40,7 @@ use rayon::prelude::*;
 use crate::error::{check_cancel, invalid, Result};
 use crate::exec::block_ready;
 use crate::grid::Grid;
+use crate::image_store::SourcePair;
 use crate::init::{initial_transform, InitFeature};
 use crate::interp::linear_at_point;
 use crate::linalg::{mat3_mul_vec, vec3_add, vec3_sub, Vec3};
@@ -283,35 +284,46 @@ pub fn prepare_samples_masked(
     bins: usize,
     moving_mask: Option<Arc<MaskVolume>>,
 ) -> Result<PreparedSamples> {
-    let binning = MiBinning::with_moving_mask(
-        fixed,
-        moving,
-        samples,
-        &TransformChain::new(),
-        bins,
-        moving_mask.as_deref(),
-    )?;
-    let kept: Vec<Option<u32>> = samples
+    prepare_fixed_samples(fixed, samples.to_vec(), bins)?.with_moving(moving, moving_mask)
+}
+
+impl PreparedSamples {
+    fn with_moving(
+        mut self,
+        moving: &Volume<f64>,
+        moving_mask: Option<Arc<MaskVolume>>,
+    ) -> Result<Self> {
+        self.binning = self
+            .binning
+            .measure_moving(moving, moving_mask.as_deref())?;
+        self.moving_mask = moving_mask;
+        Ok(self)
+    }
+}
+
+fn prepare_fixed_samples(
+    fixed: &Volume<f64>,
+    mut points: Vec<Vec3>,
+    bins: usize,
+) -> Result<PreparedSamples> {
+    const OUTSIDE: u32 = u32::MAX;
+    let binning = MiBinning::of_fixed_samples(fixed, &points, &TransformChain::new(), bins)?;
+    let mut fixed_bin: Vec<u32> = points
         .par_iter()
         .map(|s| {
             linear_at_point(fixed, *s)
                 .filter(|v| v.is_finite())
-                .map(|v| binning.fixed_bin(v) as u32)
+                .map_or(OUTSIDE, |v| binning.fixed_bin(v) as u32)
         })
         .collect();
-    let mut points = Vec::with_capacity(samples.len());
-    let mut fixed_bin = Vec::with_capacity(samples.len());
-    for (s, b) in samples.iter().zip(kept) {
-        if let Some(b) = b {
-            points.push(*s);
-            fixed_bin.push(b);
-        }
-    }
+    let mut bin_of_point = fixed_bin.iter();
+    points.retain(|_| bin_of_point.next().is_some_and(|b| *b != OUTSIDE));
+    fixed_bin.retain(|b| *b != OUTSIDE);
     Ok(PreparedSamples {
         points,
         fixed_bin,
         binning,
-        moving_mask,
+        moving_mask: None,
     })
 }
 
@@ -353,6 +365,17 @@ pub trait LinearEngine: Sync {
     ) -> Result<Self::Level<'a>> {
         self.prepare_level(fixed.clone(), moving.clone(), samples)
             .await
+    }
+
+    /// [`LinearEngine::prepare_level`] with a fixed image that is loaded only by an engine that
+    /// reads it: the samples hold what the metric needs of it.
+    async fn prepare_level_lazy<'a>(
+        &'a self,
+        fixed: impl FnOnce() -> Result<Volume<f64>>,
+        moving: Volume<f64>,
+        samples: PreparedSamples,
+    ) -> Result<Self::Level<'a>> {
+        self.prepare_level(fixed()?, moving, samples).await
     }
 }
 
@@ -935,6 +958,19 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
     cache: &mut SmoothCache,
     cancel: Option<&AtomicBool>,
 ) -> Result<LinearStageResult> {
+    let images = SourcePair::held(fixed, moving);
+    run_linear_stage_sources_async(engine, recipe, images, outer, start, cache, cancel).await
+}
+
+pub(crate) async fn run_linear_stage_sources_async<E: LinearEngine>(
+    engine: &E,
+    recipe: &LinearRecipe,
+    images: SourcePair<'_>,
+    outer: AffineTransform,
+    start: ParametricTransform,
+    cache: &mut SmoothCache,
+    cancel: Option<&AtomicBool>,
+) -> Result<LinearStageResult> {
     recipe.validate()?;
     let expected = match recipe.kind {
         LinearKind::Rigid => 6,
@@ -946,7 +982,8 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
             "start transform does not match the stage kind",
         ));
     }
-    let fixed_grid: Grid = *fixed.grid();
+    let fixed_grid: Grid = *images.fixed.grid();
+    let held = images.volumes();
     let mut seeds = SeedSequence::new(recipe.seed);
     let spec = SamplingSpec {
         strategy: SamplingStrategy::Regular,
@@ -968,7 +1005,7 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
         let sigma = recipe.smoothing_sigmas[level];
         let reuse =
             recipe.mask.is_none() && recipe.moving_mask.is_none() && recipe.cache_smoothed_images;
-        let sample_key = reuse.then(|| SampleKey {
+        let sample_key = held.filter(|_| reuse).map(|(fixed, moving)| SampleKey {
             pair: PairId::of(fixed, moving),
             sigma: sigma.to_bits(),
             voxels: recipe.sigma_units == SigmaUnits::Voxels,
@@ -977,29 +1014,36 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
             percentage: spec.percentage.to_bits(),
             bins: recipe.bins,
         });
-        let prefetch = (cfg!(not(target_arch = "wasm32"))
-            && rayon::current_thread_index().is_none()
-            && engine.completes_at_once()
-            && recipe.cache_smoothed_images
-            && level + 1 < recipe.levels())
-        .then(|| next_level_prefetch(cache, fixed, moving, recipe, &fixed_grid, level + 1, &seeds))
-        .flatten();
+        let prefetch = held
+            .filter(|_| {
+                cfg!(not(target_arch = "wasm32"))
+                    && rayon::current_thread_index().is_none()
+                    && engine.completes_at_once()
+                    && recipe.cache_smoothed_images
+                    && level + 1 < recipe.levels()
+            })
+            .and_then(|(fixed, moving)| {
+                next_level_prefetch(cache, fixed, moving, recipe, &fixed_grid, level + 1, &seeds)
+                    .map(|p| (p, fixed, moving))
+            });
         let wanted = sample_key
             .as_ref()
             .is_some_and(|k| cache.consume_planned(k));
         let reused = sample_key.as_ref().and_then(|k| cache.take_samples(k));
-        let (fixed_s, moving_s) = cache.get(
-            fixed,
-            moving,
-            sigma,
-            recipe.sigma_units,
-            recipe.cache_smoothed_images,
-        )?;
-        let mask = recipe.mask.as_ref();
-        let keep = |p: Vec3| match mask {
-            Some(m) => m.is_inside(p),
-            None => true,
+        let smoothed = match held {
+            Some((fixed, moving)) => Some(cache.get(
+                fixed,
+                moving,
+                sigma,
+                recipe.sigma_units,
+                recipe.cache_smoothed_images,
+            )?),
+            None => None,
         };
+        let mut moving_alone = None;
+        let load_fixed = || images.fixed.smoothed(sigma, recipe.sigma_units);
+        let inside = recipe.mask.as_ref().map(|m| |p: Vec3| m.is_inside(p));
+        let keep = inside.as_ref().map(|k| k as &dyn Fn(Vec3) -> bool);
         let (prepared, skip, candidates) = match reused {
             Some(p) => {
                 seeds.next_seed();
@@ -1007,19 +1051,29 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
                 (Some(p), None, n)
             }
             None => {
-                let raw = metric_sample_points(&grid, spec, &mut seeds, Some(&keep));
-                let skip = degenerate_level(&fixed_s, &raw);
-                let prepared = match skip {
-                    Some(_) => None,
-                    None => Some(prepare_samples_masked(
-                        &fixed_s,
-                        &moving_s,
-                        &raw,
-                        recipe.bins,
-                        moving_mask.clone(),
-                    )?),
+                let raw = metric_sample_points(&grid, spec, &mut seeds, keep);
+                let candidates = raw.len();
+                let fixed_s = match &smoothed {
+                    Some((f, _)) => Cow::Borrowed(f.as_ref()),
+                    None => load_fixed()?,
                 };
-                (prepared, skip, raw.len())
+                let skip = degenerate_level(&fixed_s, &raw);
+                let of_fixed = match skip {
+                    Some(_) => None,
+                    None => Some(prepare_fixed_samples(&fixed_s, raw, recipe.bins)?),
+                };
+                drop(fixed_s);
+                let prepared = match (of_fixed, &smoothed) {
+                    (None, _) => None,
+                    (Some(p), Some((_, m))) => Some(p.with_moving(m, moving_mask.clone())?),
+                    (Some(p), None) => {
+                        let m = images.moving.smoothed(sigma, recipe.sigma_units)?;
+                        let p = p.with_moving(&m, moving_mask.clone())?;
+                        moving_alone = Some(m.into_owned());
+                        Some(p)
+                    }
+                };
+                (prepared, skip, candidates)
             }
         };
         let skip = match &prepared {
@@ -1053,14 +1107,29 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
             recipe.convergence_threshold,
             recipe.convergence_window,
         );
-        let run = async {
-            let metric = engine
-                .prepare_level_borrowed(&fixed_s, &moving_s, prepared)
-                .await?;
-            optimise_level_async(&metric, &corners, current, &settings, cancel).await
+        let (corners, settings) = (&corners, &settings);
+        let run = async move {
+            let (fixed_b, moving_b);
+            let metric = match (smoothed, moving_alone) {
+                (None, Some(m)) => {
+                    let fixed = || load_fixed().map(Cow::into_owned);
+                    engine.prepare_level_lazy(fixed, m, prepared).await?
+                }
+                (None, None) => return Err(invalid("linear stage", "the moving image is missing")),
+                (Some((Cow::Owned(f), Cow::Owned(m))), _) => {
+                    engine.prepare_level(f, m, prepared).await?
+                }
+                (Some((f, m)), _) => {
+                    (fixed_b, moving_b) = (f, m);
+                    engine
+                        .prepare_level_borrowed(&fixed_b, &moving_b, prepared)
+                        .await?
+                }
+            };
+            optimise_level_async(&metric, corners, current, settings, cancel).await
         };
         let (outcome, fetched) = match &prefetch {
-            Some(p) => std::thread::scope(|s| {
+            Some((p, fixed, moving)) => std::thread::scope(|s| {
                 match std::thread::Builder::new()
                     .spawn_scoped(s, || p.run(fixed, moving, recipe, spec))
                 {
@@ -1097,14 +1166,15 @@ pub async fn run_linear_stage_cached_async<E: LinearEngine>(
             parameters: current.optimised.parameters(),
             skipped: None,
         });
-        drop((fixed_s, moving_s));
         if let Some(entry) = store {
             cache.samples.push(entry);
         }
-        if let Some(fetched) = fetched.filter(|_| cache.owner == Some(PairId::of(fixed, moving))) {
-            if let Some((f, m)) = fetched.smoothed.filter(|_| {
-                !cache.has_smoothed(PairId::of(fixed, moving), fetched.sigma, recipe.sigma_units)
-            }) {
+        let pair = held.map(|(fixed, moving)| PairId::of(fixed, moving));
+        if let (Some(fetched), Some(pair)) = (fetched, pair.filter(|p| cache.owner == Some(*p))) {
+            if let Some((f, m)) = fetched
+                .smoothed
+                .filter(|_| !cache.has_smoothed(pair, fetched.sigma, recipe.sigma_units))
+            {
                 let voxels = recipe.sigma_units == SigmaUnits::Voxels;
                 cache.entries.push((fetched.sigma.to_bits(), voxels, f, m));
             }

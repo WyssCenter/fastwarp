@@ -33,9 +33,9 @@
 use std::path::Path;
 
 use fastwarp_niftiio::WriterOptions;
-use ndarray::Array5;
+use ndarray::{ArrayView5, ShapeBuilder};
 
-use crate::error::{RegError, Result};
+use crate::error::{invalid, RegError, Result};
 use crate::nifti_io::{
     grid_from_header, header_from_grid, open_bytes, read_array_f64, read_array_f64_from,
     MEMORY_LABEL,
@@ -108,7 +108,7 @@ fn field_from_array(
 
 /// Writes a displacement field as `f32`, `dim = [5, nx, ny, nz, 1, 3]`, intent `1007`.
 pub fn write_field_nifti(path: &Path, field: &DisplacementField) -> Result<()> {
-    let (arr, hdr) = field_array(field);
+    let (arr, hdr) = field_array(field)?;
     WriterOptions::new(path)
         .reference_header(&hdr)
         .write_nifti(&arr)
@@ -129,7 +129,7 @@ pub(crate) fn write_field_nifti_to<W: std::io::Write>(
     gzip: bool,
     out: W,
 ) -> Result<W> {
-    let (arr, hdr) = field_array(field);
+    let (arr, hdr) = field_array(field)?;
     WriterOptions::in_memory(gzip)
         .reference_header(&hdr)
         .write_nifti_to(out, &arr)
@@ -139,15 +139,15 @@ pub(crate) fn write_field_nifti_to<W: std::io::Write>(
         })
 }
 
-fn field_array(field: &DisplacementField) -> (Array5<f32>, nifti::NiftiHeader) {
+fn field_array(field: &DisplacementField) -> Result<(ArrayView5<'_, f32>, nifti::NiftiHeader)> {
     let g = field.grid();
     let [nx, ny, nz] = g.size();
-    let arr = Array5::from_shape_fn((nx, ny, nz, 1, 3), |(i, j, k, _, c)| {
-        field.data()[g.linear_index(i, j, k) * 3 + c]
-    });
+    let strides = (3, 3 * nx, 3 * nx * ny, 3 * nx * ny * nz, 1);
+    let arr = ArrayView5::from_shape((nx, ny, nz, 1, 3).strides(strides), field.data())
+        .map_err(|e| invalid("field file", e.to_string()))?;
     let mut hdr = header_from_grid(g);
     hdr.intent_code = INTENT_VECTOR;
-    (arr, hdr)
+    Ok((arr, hdr))
 }
 
 #[cfg(test)]
@@ -155,7 +155,33 @@ fn field_array(field: &DisplacementField) -> (Array5<f32>, nifti::NiftiHeader) {
 mod tests {
     use super::*;
     use crate::grid::Grid;
+    use ndarray::Array5;
     use nifti::NiftiHeader;
+
+    #[test]
+    fn the_field_is_written_like_a_copy_in_file_order() {
+        for size in [[5, 4, 3], [1, 4, 3], [6, 1, 1], [1, 1, 1]] {
+            let g = Grid::new(size, [1.0; 3], [0.0; 3], crate::linalg::IDENTITY3).unwrap();
+            let data = (0..3 * g.num_voxels()).map(|i| i as f32 * 0.5).collect();
+            let field = DisplacementField::new(g, data).unwrap();
+            let (view, hdr) = field_array(&field).unwrap();
+            let [nx, ny, nz] = size;
+            let copy = Array5::from_shape_fn((nx, ny, nz, 1, 3), |(i, j, k, _, c)| {
+                field.data()[g.linear_index(i, j, k) * 3 + c]
+            });
+            assert_eq!(view, copy);
+            for gzip in [false, true] {
+                let expected = WriterOptions::in_memory(gzip)
+                    .reference_header(&hdr)
+                    .write_nifti_to(Vec::new(), &copy)
+                    .unwrap();
+                assert!(
+                    format_field_nifti(&field, gzip).unwrap() == expected,
+                    "{size:?}"
+                );
+            }
+        }
+    }
 
     fn tmp(name: &str) -> std::path::PathBuf {
         let d = std::env::temp_dir().join(format!(

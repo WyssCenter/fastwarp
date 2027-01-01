@@ -249,6 +249,7 @@ impl<'a> GpuMiLevel<'a> {
             .ctx
             .queue
             .write_buffer(sample_buf.buffer(), 0, bytemuck::cast_slice(&records));
+        drop(records);
         let moving_img = backend.upload_image(moving).await?;
         let grid = *moving.grid();
         let (mask_words, mask_grid) = match samples.moving_mask.as_deref() {
@@ -569,10 +570,11 @@ impl LinearEngine for WgpuBackend {
 
     async fn prepare_level<'a>(
         &'a self,
-        _fixed: Volume<f64>,
+        fixed: Volume<f64>,
         moving: Volume<f64>,
         samples: PreparedSamples,
     ) -> RegResult<GpuMiLevel<'a>> {
+        drop(fixed);
         GpuMiLevel::new(self, &moving, &samples, CHUNK).await
     }
 
@@ -583,6 +585,15 @@ impl LinearEngine for WgpuBackend {
         samples: PreparedSamples,
     ) -> RegResult<GpuMiLevel<'a>> {
         GpuMiLevel::new(self, moving, &samples, CHUNK).await
+    }
+
+    async fn prepare_level_lazy<'a>(
+        &'a self,
+        _fixed: impl FnOnce() -> RegResult<Volume<f64>>,
+        moving: Volume<f64>,
+        samples: PreparedSamples,
+    ) -> RegResult<GpuMiLevel<'a>> {
+        GpuMiLevel::new(self, &moving, &samples, CHUNK).await
     }
 }
 

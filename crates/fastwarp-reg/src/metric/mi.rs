@@ -57,6 +57,7 @@ use crate::metric::cc::NO_VOXEL_IN_MASKS;
 use crate::transform::{LinearMovingTransform, TransformChain};
 use crate::volume::Volume;
 
+const RANGE_CHUNK: usize = 1 << 14;
 const PADDING: usize = 2;
 
 /// The error message when no sample of an evaluation contributes (ITK's "All samples map outside
@@ -240,15 +241,21 @@ pub fn fixed_sample_range(
     samples: &[Vec3],
     fixed_transform: &TransformChain,
 ) -> (usize, Option<(f64, f64)>) {
-    let observed: Vec<f64> = samples
-        .par_iter()
-        .filter_map(|s| nearest_index_value(fixed, fixed_transform.apply(*s)))
-        .filter(|v| v.is_finite())
+    let widen = |r: Option<(f64, f64)>, (a, b): (f64, f64)| {
+        Some(r.map_or((a, b), |(lo, hi)| (lo.min(a), hi.max(b))))
+    };
+    let parts: Vec<(usize, Option<(f64, f64)>)> = samples
+        .par_chunks(RANGE_CHUNK)
+        .map(|part| {
+            part.iter()
+                .filter_map(|s| nearest_index_value(fixed, fixed_transform.apply(*s)))
+                .filter(|v| v.is_finite())
+                .fold((0, None), |(n, r), v| (n + 1, widen(r, (v, v))))
+        })
         .collect();
-    let range = observed.iter().fold(None, |r: Option<(f64, f64)>, &v| {
-        Some(r.map_or((v, v), |(lo, hi)| (lo.min(v), hi.max(v))))
-    });
-    (observed.len(), range)
+    parts.into_iter().fold((0, None), |(n, r), (m, part)| {
+        (n + m, part.map_or(r, |p| widen(r, p)))
+    })
 }
 
 impl MiBinning {
@@ -277,6 +284,19 @@ impl MiBinning {
         bins: usize,
         moving_mask: Option<&MaskVolume>,
     ) -> Result<Self> {
+        Self::of_fixed_samples(fixed, samples, fixed_transform, bins)?
+            .measure_moving(moving, moving_mask)
+    }
+
+    /// The fixed side of [`MiBinning::with_moving_mask`], with `[0, 1]` as the moving range
+    /// until [`MiBinning::measure_moving`] measures it, so that the two images need not be in
+    /// memory together.
+    pub(crate) fn of_fixed_samples(
+        fixed: &Volume<f64>,
+        samples: &[Vec3],
+        fixed_transform: &TransformChain,
+        bins: usize,
+    ) -> Result<Self> {
         if bins <= 2 * PADDING {
             return Err(invalid(
                 "mattes",
@@ -293,6 +313,15 @@ impl MiBinning {
                 "the fixed image is constant over the samples",
             ));
         }
+        Self::from_ranges(bins, (fixed_min, fixed_max), (0.0, 1.0))
+    }
+
+    /// This geometry with the moving range of `moving`, measured inside `moving_mask` if given.
+    pub(crate) fn measure_moving(
+        &self,
+        moving: &Volume<f64>,
+        moving_mask: Option<&MaskVolume>,
+    ) -> Result<Self> {
         let moving_range = match moving_mask {
             None => finite_range(moving.data().iter().copied()),
             Some(m) => mask_volume_range(moving, m),
@@ -303,7 +332,7 @@ impl MiBinning {
                 empty_range_message("moving", moving_mask.is_some()),
             )
         })?;
-        Self::from_ranges(bins, (fixed_min, fixed_max), moving_range)
+        Self::from_ranges(self.bins, (self.fixed_min, self.fixed_max), moving_range)
     }
 
     /// The bin geometry of the given `(min, max)` intensity ranges, as ITK's `Initialize` derives

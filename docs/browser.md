@@ -178,17 +178,20 @@ GPUs. One image pair only: several channels, masks and other recipes need the
   ran short, which happens now and then on some phones and computers, the page says that instead:
   run it again. If it happens again on the 1 mm grid, the GPU may be too slow for its longest steps
   (the browser stops a step that takes too long): choose the 2 mm grid.
-- **Computer memory.** During the registration the tab holds the prepared copies of both images
-  in double precision; afterwards it holds the displacement fields in single precision, the warped
-  image and the zip file. WebAssembly in a browser can use at most 4 GiB, and its memory does not
-  shrink during a visit of the page. A 1 mm registration of the sample used 435 MiB of WebAssembly
-  memory while the GPU worked and 836 MiB in all, with the 210 MiB zip file; phones also share
-  their memory with the GPU, which needs about 0.8 GiB more for the 1 mm grid.
+- **Computer memory.** WebAssembly in a browser can use at most 4 GiB, and its memory never
+  shrinks, so the page keeps little in it: the prepared copies of both images (165 MiB in double
+  precision for the sample) wait in JavaScript memory and are freed when the last SyN level
+  starts, the zip file is put together outside WebAssembly, and every run starts with a new
+  WebAssembly memory. A 1 mm registration of the sample used 249 MiB of WebAssembly memory while
+  the GPU worked and 457 MiB at the end, for the displacement fields and the warped image, beside
+  the 210 MiB zip file. Phones share their memory with the GPU, which needs about 0.8 GiB more for
+  the 1 mm grid.
 - **Speed.** Slower than natively: the optimisers wait for many small results from the GPU, and
   each takes longer to come back in a browser, and the CPU parts (reading, resampling, writing
   compressed files) run on one core. On one laptop GPU (Intel Arc 140V) Chrome registered the
-  sample in 13 s on the 2 mm grid and in 33 s on the 1 mm grid; `fastwarp register` took 2.5 s
-  for the 2 mm grid on the same GPU.
+  sample in 13 s on the 2 mm grid and in 33 s on the 1 mm grid. `fastwarp register` took 2.5 s
+  for the 2 mm grid on the same GPU. Every further run in the same page starts
+  the GPU again, which takes a few seconds more.
 
 ## Problems?
 

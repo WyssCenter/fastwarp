@@ -302,6 +302,23 @@ impl<B: Sync, E: LinearEngine> LinearEngine for Observed<'_, B, E> {
             tracker: self.tracker,
         })
     }
+
+    async fn prepare_level_lazy<'b>(
+        &'b self,
+        fixed: impl FnOnce() -> Result<Volume<f64>>,
+        moving: Volume<f64>,
+        samples: PreparedSamples,
+    ) -> Result<Self::Level<'b>> {
+        self.tracker.linear_level();
+        let inner = self
+            .engine
+            .prepare_level_lazy(fixed, moving, samples)
+            .await?;
+        Ok(ObservedLevel {
+            inner,
+            tracker: self.tracker,
+        })
+    }
 }
 
 impl<B: Backend, E: Sync> Observed<'_, B, E> {

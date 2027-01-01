@@ -134,6 +134,9 @@ fn a_field_comes_back_as_a_displacement_field_like_its_f64_download() {
     assert_eq!(direct.grid(), through_f64.grid());
     let bits = |v: &[f32]| v.iter().map(|x| x.to_bits()).collect::<Vec<_>>();
     assert_eq!(bits(direct.data()), bits(through_f64.data()));
+    let by_component = block_on(b.download_displacement_field_by_component(&field)).unwrap();
+    assert_eq!(by_component.grid(), direct.grid());
+    assert_eq!(bits(by_component.data()), bits(direct.data()));
 }
 
 #[test]
