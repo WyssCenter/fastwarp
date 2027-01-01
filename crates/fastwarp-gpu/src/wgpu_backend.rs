@@ -80,6 +80,7 @@ const CC_DERIV_STORAGE_BUFFERS: u32 = 8;
 /// with the number of slices.
 pub(crate) const CC_SLAB_SLICES: u32 = 64;
 const REFERENCE_SAMPLES: usize = 1 << 18;
+const UPLOAD_VOXELS: usize = 1 << 21;
 const REFERENCE_SHARE: usize = 16;
 const REFERENCE_NEGLIGIBLE: f32 = 1.0 / 1024.0;
 
@@ -1956,13 +1957,19 @@ impl Backend for WgpuBackend {
     async fn upload_image(&self, volume: &Volume<f64>) -> RegResult<GpuImage> {
         let grid = *volume.grid();
         let buf = self.image_buffer(&grid).await?;
-        let data: Vec<f32> = volume.data().iter().map(|v| *v as f32).collect();
-        self.ctx
-            .queue
-            .write_buffer(buf.buffer(), 0, bytemuck::cast_slice(&data));
+        let mut part: Vec<f32> = Vec::with_capacity(UPLOAD_VOXELS.min(volume.data().len()));
+        for (i, values) in volume.data().chunks(UPLOAD_VOXELS).enumerate() {
+            part.clear();
+            part.extend(values.iter().map(|v| *v as f32));
+            self.ctx.queue.write_buffer(
+                buf.buffer(),
+                (i * UPLOAD_VOXELS * 4) as u64,
+                bytemuck::cast_slice(&part),
+            );
+        }
         self.uploads.fetch_add(1, Ordering::Relaxed);
         self.forget_trim();
-        let reference = intensity_reference(&data);
+        let reference = intensity_reference(volume.data().iter().map(|v| *v as f32));
         Ok(GpuImage {
             buf,
             grid,
@@ -2074,18 +2081,7 @@ impl Backend for WgpuBackend {
                 .map_err(gerr)?;
             return DisplacementField::new(field.grid, values);
         }
-        let data = self
-            .ctx
-            .read_f32_async(field.buf.buffer(), 3 * n)
-            .await
-            .map_err(gerr)?;
-        let mut values = vec![0.0f32; 3 * n];
-        values.par_chunks_mut(3).enumerate().for_each(|(i, v)| {
-            v[0] = data[i];
-            v[1] = data[n + i];
-            v[2] = data[2 * n + i];
-        });
-        DisplacementField::new(field.grid, values)
+        self.download_displacement_field_by_component(field).await
     }
 
     async fn copy_field(&self, field: &GpuField) -> RegResult<GpuField> {
@@ -2530,6 +2526,35 @@ impl Backend for WgpuBackend {
 }
 
 impl WgpuBackend {
+    /// [`Backend::download_displacement_field`] one component at a time, for WebAssembly, where
+    /// a mapped buffer is a copy in the module's own memory: beside the result it holds two
+    /// copies of one component instead of four of the whole field.
+    pub async fn download_displacement_field_by_component(
+        &self,
+        field: &GpuField,
+    ) -> RegResult<DisplacementField> {
+        let n = field.grid.num_voxels();
+        let len = (n * 4) as u64;
+        let staging = OwnedBuffer(self.ctx.staging_buffer_async(len).await.map_err(gerr)?);
+        let mut values = vec![0.0f32; 3 * n];
+        for c in 0..3 {
+            let bytes = self
+                .ctx
+                .read_bytes_staged_async(field.buf.buffer(), c as u64 * len, len, &staging)
+                .await
+                .map_err(gerr)?;
+            for (v, b) in values
+                .as_chunks_mut::<3>()
+                .0
+                .iter_mut()
+                .zip(bytes.as_chunks::<4>().0)
+            {
+                v[c] = f32::from_ne_bytes(*b);
+            }
+        }
+        DisplacementField::new(field.grid, values)
+    }
+
     /// Records ITK's fixed-point inversion of `field` from `initial` (updated in place and
     /// returned) and returns the device buffer of its state words (maximum and mean error, steps
     /// executed), `None` when `params` allows no step.
@@ -2695,12 +2720,10 @@ fn cc_uniform(grid: &Grid, radius: u32) -> RegResult<CcFinalU> {
 /// that cancels in the sums of squares. Zero when no value is that frequent, or when the most
 /// frequent one is at most `2^-10` times the largest magnitude; the image then enters the
 /// kernels unchanged. Signed zeros count as one value.
-fn intensity_reference(data: &[f32]) -> f32 {
+fn intensity_reference(data: impl ExactSizeIterator<Item = f32>) -> f32 {
     let stride = data.len().div_ceil(REFERENCE_SAMPLES).max(1);
     let mut samples: Vec<f32> = data
-        .iter()
         .step_by(stride)
-        .copied()
         .filter(|v| v.is_finite())
         .map(|v| if v == 0.0 { 0.0 } else { v })
         .collect();
@@ -2808,31 +2831,37 @@ mod tests {
 
     #[test]
     fn the_reference_is_a_frequent_value_or_zero() {
-        assert_eq!(intensity_reference(&[]).to_bits(), 0.0f32.to_bits());
         assert_eq!(
-            intensity_reference(&[f32::NAN; 8]).to_bits(),
+            intensity_reference(std::iter::empty()).to_bits(),
+            0.0f32.to_bits()
+        );
+        assert_eq!(
+            intensity_reference([f32::NAN; 8].into_iter()).to_bits(),
             0.0f32.to_bits()
         );
         let distinct: Vec<f32> = (0..64).map(|i| 100.0 + i as f32).collect();
-        assert_eq!(intensity_reference(&distinct), 0.0);
+        assert_eq!(intensity_reference(distinct.iter().copied()), 0.0);
         let mut background = distinct.clone();
         background.extend([1000.0; 5]);
-        assert_eq!(intensity_reference(&background), 1000.0);
+        assert_eq!(intensity_reference(background.iter().copied()), 1000.0);
         background.truncate(64);
         background.extend([1000.0; 4]);
-        assert_eq!(intensity_reference(&background), 0.0);
+        assert_eq!(intensity_reference(background.iter().copied()), 0.0);
         let mut signed = vec![-0.0f32; 20];
         signed.extend([0.0; 20]);
         signed.extend([5.0; 30]);
-        assert_eq!(intensity_reference(&signed).to_bits(), 0.0f32.to_bits());
+        assert_eq!(
+            intensity_reference(signed.iter().copied()).to_bits(),
+            0.0f32.to_bits()
+        );
         let mut tiny = vec![5e-4f32; 40];
         tiny.push(1.0);
-        assert_eq!(intensity_reference(&tiny), 0.0);
+        assert_eq!(intensity_reference(tiny.iter().copied()), 0.0);
         let mut small = vec![2e-3f32; 40];
         small.push(1.0);
-        assert_eq!(intensity_reference(&small), 2e-3);
+        assert_eq!(intensity_reference(small.iter().copied()), 2e-3);
         let mut tie = vec![3.0f32; 10];
         tie.extend([2.0; 10]);
-        assert_eq!(intensity_reference(&tie), 2.0);
+        assert_eq!(intensity_reference(tie.iter().copied()), 2.0);
     }
 }

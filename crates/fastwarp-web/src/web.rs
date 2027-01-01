@@ -9,11 +9,12 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use fastwarp_gpu::device::required_limits;
 use fastwarp_gpu::{BackendSelect, WgpuBackend};
 use fastwarp_reg::Backend;
-use js_sys::{Function, Uint8Array};
+use js_sys::{Array, Function, Uint8Array};
 use serde_json::{json, Value};
 use wasm_bindgen::prelude::*;
 
 use crate::diag::{failure_json, panic_json, run_failure_json, selftest_json};
+use crate::js_memory::{JsArchive, JsImages};
 use crate::options::parse_options;
 use crate::progress::Progress;
 use crate::run::{
@@ -330,7 +331,7 @@ pub fn view_slice(axis: u32, index: u32, layer: u32) -> Result<Uint8Array, JsVal
 }
 
 /// Registers `moving` onto `fixed` (NIfTI bytes, `.nii` or `.nii.gz`) and returns the zip
-/// archive of the outputs. `options_json`: `{"grid": "1mm" | "2mm", "plan": "default" | "short"}`. `on_progress` is called
+/// archive of the outputs in parts, `Uint8Array`s that make up the file one after another. `options_json`: `{"grid": "1mm" | "2mm", "plan": "default" | "short"}`. `on_progress` is called
 /// with a JSON text per progress step. A failed run's error carries `diagnostics`, a JSON text with
 /// its kind, the last progress step, the plan and the state of the GPU device.
 #[wasm_bindgen]
@@ -339,7 +340,7 @@ pub async fn register(
     moving: Uint8Array,
     options_json: String,
     on_progress: Function,
-) -> Result<Uint8Array, JsValue> {
+) -> Result<Array, JsValue> {
     if RUNNING.swap(true, Ordering::SeqCst) {
         return Err(js_error(&RunError::Invalid(
             "a registration is already running".into(),
@@ -360,7 +361,7 @@ pub async fn register(
     result.map_err(|e| js_run_error(&e))
 }
 
-async fn run(fixed: Vec<u8>, moving: Vec<u8>, options_json: &str) -> Result<Uint8Array, RunError> {
+async fn run(fixed: Vec<u8>, moving: Vec<u8>, options_json: &str) -> Result<Array, RunError> {
     let options = parse_options(options_json).map_err(RunError::Invalid)?;
     report(&Progress::phase("gpu"));
     let backend = backend().await?;
@@ -385,6 +386,8 @@ async fn run(fixed: Vec<u8>, moving: Vec<u8>, options_json: &str) -> Result<Uint
         adapter: adapter_json(&backend),
         zip_time: Some(local_time()),
         on_plan: Some(Box::new(|plan: &Value| keep(&PLAN, Some(plan.clone())))),
+        store: Some(Box::new(JsImages)),
+        archive: JsArchive::default(),
     };
     let peak = || Some(backend.peak_allocated_bytes());
     let reporter: fn(&Progress) = report;
@@ -394,7 +397,7 @@ async fn run(fixed: Vec<u8>, moving: Vec<u8>, options_json: &str) -> Result<Uint
         Ok(finished) => {
             backend.release_idle_buffers();
             VIEWER.with(|cell| *cell.borrow_mut() = Some(finished.viewer));
-            Ok(Uint8Array::from(finished.archive.as_slice()))
+            Ok(finished.archive.into_parts())
         }
         Err(e) => {
             let oom_errors = backend

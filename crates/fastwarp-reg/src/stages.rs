@@ -46,22 +46,23 @@ use crate::backend::Backend;
 use crate::error::{invalid, RegError, Result};
 use crate::exec::block_ready;
 use crate::grid::Grid;
+use crate::image_store::{ImageStore, SourcePair, StageChannel, StageImage};
 use crate::init::{initial_transform, InitFeature};
 use crate::linalg::IDENTITY3;
 use crate::linear::{
-    run_linear_stage_cached_async, with_center, LinearEngine, LinearKind, LinearRecipe,
+    run_linear_stage_sources_async, with_center, LinearEngine, LinearKind, LinearRecipe,
     LinearStageResult, SmoothCache,
 };
 use crate::mask::MaskVolume;
-use crate::preprocess::histogram_match_volume;
+use crate::preprocess::{histogram_match_volume, preprocess_volume_owned};
 use crate::recipe::SynRecipe;
 use crate::register::{
-    check_winsorize, prepare_channels_owned, prepare_channels_with, LinearPlan, PreparedChannels,
+    check_winsorize, prepare_channels_with, resample_channels_owned, LinearPlan, PreparedChannels,
     RegisterTimings, WINSORIZE_LOWER, WINSORIZE_UPPER,
 };
 use crate::syn::{
-    run_syn_last_stage_cached_async, run_syn_stage_cached_async, PriorWarp, SynLevelTrace,
-    SynOptions, SynStart,
+    run_syn_last_stage_cached_async, run_syn_stage_cached_async, PriorWarp, SynChannel,
+    SynLevelTrace, SynOptions, SynStart,
 };
 use crate::transform::ants_io::{
     with_suffix, AFFINE_SUFFIX, COMPOSITE_SUFFIX, INVERSE_COMPOSITE_SUFFIX, INVERSE_WARP_SUFFIX,
@@ -332,10 +333,24 @@ pub async fn run_linear_stages_async<E: LinearEngine>(
     cache: &mut SmoothCache,
     cancel: Option<&AtomicBool>,
 ) -> Result<(Vec<LinearStageResult>, AffineTransform)> {
+    let images = SourcePair::held(fixed, moving);
+    run_linear_sources_async(engine, initial, stages, images, cache, cancel).await
+}
+
+async fn run_linear_sources_async<E: LinearEngine>(
+    engine: &E,
+    initial: AffineTransform,
+    stages: &[LinearRecipe],
+    images: SourcePair<'_>,
+    cache: &mut SmoothCache,
+    cancel: Option<&AtomicBool>,
+) -> Result<(Vec<LinearStageResult>, AffineTransform)> {
     let mut current = initial;
     let mut center = initial.center;
     let mut results = Vec::with_capacity(stages.len());
-    cache.plan_samples(fixed, moving, stages);
+    if let Some((fixed, moving)) = images.volumes() {
+        cache.plan_samples(fixed, moving, stages);
+    }
     for recipe in stages {
         let start = match recipe.kind {
             LinearKind::Rigid => ParametricTransform::euler3d([0.0; 6], center),
@@ -343,8 +358,8 @@ pub async fn run_linear_stages_async<E: LinearEngine>(
                 ParametricTransform::affine(&AffineTransform::new(IDENTITY3, [0.0; 3], center))
             }
         };
-        let stage = match run_linear_stage_cached_async(
-            engine, recipe, fixed, moving, current, start, cache, cancel,
+        let stage = match run_linear_stage_sources_async(
+            engine, recipe, images, current, start, cache, cancel,
         )
         .await
         {
@@ -437,15 +452,76 @@ pub async fn register_stages_async<B: Backend, E: LinearEngine>(
     check_stage_channels(plan, fixed.len())?;
     let mut timings = RegisterTimings::default();
     let prepared = prepare_channels_with(fixed, moving, iso_mm, plan.winsorize, &mut timings)?;
-    run_prepared_stages(backend, engine, plan, prepared, timings, options, true).await
+    let PreparedChannels {
+        mut channels,
+        fixed_raw,
+        moving_raw,
+    } = prepared;
+    let initial = plan_start(plan, &fixed_raw, &moving_raw, &mut timings)?;
+    drop(fixed_raw);
+    match_histograms(plan, &mut channels, &mut timings)?;
+    let channels = channels
+        .into_iter()
+        .map(|c| StageChannel {
+            fixed: StageImage::Held(c.fixed),
+            moving: StageImage::Held(c.moving),
+        })
+        .collect();
+    let moving_first = moving_raw.into_iter().next();
+    run_prepared_stages(
+        backend,
+        engine,
+        plan,
+        channels,
+        initial,
+        moving_first,
+        timings,
+        options,
+    )
+    .await
+}
+
+fn plan_start(
+    plan: &StagePlan,
+    fixed_raw: &[Volume<f64>],
+    moving_raw: &[Volume<f64>],
+    timings: &mut RegisterTimings,
+) -> Result<AffineTransform> {
+    let t = Stopwatch::start();
+    let initial = match plan.initial {
+        InitialTransform::CentreOfMass => {
+            initial_transform(&fixed_raw[0], &moving_raw[0], InitFeature::CentreOfMass)?
+        }
+        InitialTransform::Identity => AffineTransform::identity(),
+        InitialTransform::Affine(a) => a,
+    };
+    timings.linear_s += t.elapsed().as_secs_f64();
+    Ok(initial)
+}
+
+fn match_histograms(
+    plan: &StagePlan,
+    channels: &mut [SynChannel],
+    timings: &mut RegisterTimings,
+) -> Result<()> {
+    if plan.histogram_matching {
+        let t = Stopwatch::start();
+        for channel in channels {
+            channel.moving = histogram_match_volume(&channel.moving, &channel.fixed)?;
+        }
+        timings.preprocess_s += t.elapsed().as_secs_f64();
+    }
+    Ok(())
 }
 
 /// [`register_stages_async`] taking the images by value, for a caller with little memory: an
 /// image already on the registration grid is used without a copy, and each input is dropped as
 /// soon as the stages no longer need it. With `warp_moving` false the moving image is not warped
 /// onto the registration grid, so it is dropped after the start transform: `warped` is then a
-/// zero volume of one voxel and `timings.warp_s` is 0. The transforms are the same as those of
-/// [`register_stages_async`].
+/// zero volume of one voxel and `timings.warp_s` is 0. With `store` the preprocessed images wait
+/// there between the levels instead of in the program's memory, and are released once the last
+/// SyN level has them on the backend; the smoothed images are then not cached between stages. The
+/// transforms are the same as those of [`register_stages_async`].
 #[allow(clippy::too_many_arguments)]
 pub async fn register_stages_owned_async<B: Backend, E: LinearEngine>(
     backend: &B,
@@ -456,18 +532,43 @@ pub async fn register_stages_owned_async<B: Backend, E: LinearEngine>(
     iso_mm: Option<f64>,
     options: &SynOptions<'_>,
     warp_moving: bool,
+    store: Option<&dyn ImageStore>,
 ) -> Result<StagesOutput> {
     check_stage_channels(plan, fixed.len())?;
     let mut timings = RegisterTimings::default();
-    let prepared = prepare_channels_owned(fixed, moving, iso_mm, plan.winsorize, &mut timings)?;
+    let (fixed, moving) =
+        resample_channels_owned(fixed, moving, iso_mm, plan.winsorize, &mut timings)?;
+    let initial = plan_start(plan, &fixed, &moving, &mut timings)?;
+    let moving_first = moving.first().filter(|_| warp_moving).cloned();
+    let (lower, upper) = plan.winsorize.unwrap_or((0.0, 1.0));
+    let t = Stopwatch::start();
+    let mut prepared = Vec::with_capacity(fixed.len());
+    for (f, m) in fixed.into_iter().zip(moving) {
+        prepared.push(SynChannel {
+            fixed: preprocess_volume_owned(f, lower, upper, 0.0, 1.0)?,
+            moving: preprocess_volume_owned(m, lower, upper, 0.0, 1.0)?,
+        });
+    }
+    timings.preprocess_s += t.elapsed().as_secs_f64();
+    match_histograms(plan, &mut prepared, &mut timings)?;
+    let channels = prepared
+        .into_iter()
+        .map(|c| {
+            Ok(StageChannel {
+                fixed: StageImage::new(c.fixed, store)?,
+                moving: StageImage::new(c.moving, store)?,
+            })
+        })
+        .collect::<Result<Vec<_>>>()?;
     run_prepared_stages(
         backend,
         engine,
         plan,
-        prepared,
+        channels,
+        initial,
+        moving_first,
         timings,
         options,
-        warp_moving,
     )
     .await
 }
@@ -498,55 +599,34 @@ async fn run_prepared_stages<B: Backend, E: LinearEngine>(
     backend: &B,
     engine: &E,
     plan: &StagePlan,
-    prepared: PreparedChannels,
+    channels: Vec<StageChannel>,
+    initial: AffineTransform,
+    moving_first: Option<Volume<f64>>,
     mut timings: RegisterTimings,
     options: &SynOptions<'_>,
-    warp_moving: bool,
 ) -> Result<StagesOutput> {
-    let PreparedChannels {
-        mut channels,
-        fixed_raw,
-        moving_raw,
-    } = prepared;
-    if plan.histogram_matching {
-        let t = Stopwatch::start();
-        for channel in &mut channels {
-            channel.moving = histogram_match_volume(&channel.moving, &channel.fixed)?;
-        }
-        timings.preprocess_s += t.elapsed().as_secs_f64();
-    }
+    let sources: Vec<SourcePair<'_>> = channels.iter().map(StageChannel::sources).collect();
+    let first = *sources
+        .first()
+        .ok_or_else(|| invalid("register", "no moving channel"))?;
     let t = Stopwatch::start();
-    let initial = match plan.initial {
-        InitialTransform::CentreOfMass => {
-            initial_transform(&fixed_raw[0], &moving_raw[0], InitFeature::CentreOfMass)?
-        }
-        InitialTransform::Identity => AffineTransform::identity(),
-        InitialTransform::Affine(a) => a,
-    };
-    drop(fixed_raw);
-    let moving_first = match moving_raw.into_iter().next() {
-        Some(m) => warp_moving.then_some(m),
-        None => return Err(invalid("register", "no moving channel")),
-    };
     let mut cache = SmoothCache::default();
-    let (mut linear, mut total) = run_linear_stages_async(
+    let (mut linear, mut total) = run_linear_sources_async(
         engine,
         initial,
         &plan.linear,
-        &channels[0].fixed,
-        &channels[0].moving,
+        first,
         &mut cache,
         options.cancel,
     )
     .await?;
     let mut linear_check = None;
     if let Some(check) = &plan.linear_check {
-        let (masked, masked_total) = run_linear_stages_async(
+        let (masked, masked_total) = run_linear_sources_async(
             engine,
             initial,
             &check.stages,
-            &channels[0].fixed,
-            &channels[0].moving,
+            first,
             &mut cache,
             options.cancel,
         )
@@ -562,7 +642,7 @@ async fn run_prepared_stages<B: Backend, E: LinearEngine>(
             used_mask,
         });
     }
-    timings.linear_s = t.elapsed().as_secs_f64();
+    timings.linear_s += t.elapsed().as_secs_f64();
     let t = Stopwatch::start();
     let mut prior: Option<PriorWarp> = None;
     let mut fields = None;
@@ -579,7 +659,7 @@ async fn run_prepared_stages<B: Backend, E: LinearEngine>(
             let (warp, inverse_warp, levels) = run_syn_last_stage_cached_async(
                 backend,
                 recipe,
-                &channels,
+                &sources,
                 start,
                 options,
                 Some(&mut cache),
@@ -591,7 +671,7 @@ async fn run_prepared_stages<B: Backend, E: LinearEngine>(
             let out = run_syn_stage_cached_async(
                 backend,
                 recipe,
-                &channels,
+                &sources,
                 start,
                 options,
                 Some(&mut cache),
@@ -606,7 +686,8 @@ async fn run_prepared_stages<B: Backend, E: LinearEngine>(
     }
     drop(prior);
     drop(cache);
-    let grid = *channels[0].fixed.grid();
+    let grid = *first.fixed.grid();
+    drop(sources);
     drop(channels);
     let pair = match fields {
         Some((warp, inverse_warp)) => {
@@ -806,7 +887,11 @@ pub fn stage_output_files(
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::rc::Rc;
+
     use crate::cpu::CpuBackend;
+    use crate::image_store::StoredImage;
     use crate::linear::CpuLinearEngine;
     use crate::register::register_full;
     use crate::transform::{read_composite_pair, read_transform_file};
@@ -908,6 +993,54 @@ mod tests {
         assert!(staged.deformable);
     }
 
+    #[derive(Default)]
+    struct Shelved {
+        values: RefCell<Option<Vec<f64>>>,
+        loads: Cell<usize>,
+    }
+
+    impl StoredImage for Rc<Shelved> {
+        fn load(&self) -> Result<Vec<f64>> {
+            self.loads.set(self.loads.get() + 1);
+            self.values
+                .borrow()
+                .clone()
+                .ok_or_else(|| invalid("shelf", "the image was released"))
+        }
+
+        fn release(&self) {
+            self.values.borrow_mut().take();
+        }
+    }
+
+    struct Shelf {
+        images: RefCell<Vec<Rc<Shelved>>>,
+        room: usize,
+    }
+
+    impl Shelf {
+        fn with_room(room: usize) -> Self {
+            Self {
+                images: RefCell::default(),
+                room,
+            }
+        }
+    }
+
+    impl ImageStore for Shelf {
+        fn store(&self, values: Vec<f64>) -> std::result::Result<Box<dyn StoredImage>, Vec<f64>> {
+            if self.images.borrow().len() == self.room {
+                return Err(values);
+            }
+            let image = Rc::new(Shelved {
+                values: RefCell::new(Some(values)),
+                loads: Cell::new(0),
+            });
+            self.images.borrow_mut().push(Rc::clone(&image));
+            Ok(Box::new(image))
+        }
+    }
+
     #[test]
     fn the_owned_call_gives_the_results_of_the_borrowed_one() {
         let (fx, mv) = pair();
@@ -928,7 +1061,7 @@ mod tests {
                 &options,
             )
             .unwrap();
-            let owned = |warp_moving| {
+            let owned = |warp_moving, store: Option<&dyn ImageStore>| {
                 block_ready(register_stages_owned_async(
                     &CpuBackend,
                     &CpuLinearEngine,
@@ -938,20 +1071,93 @@ mod tests {
                     Some(mm),
                     &options,
                     warp_moving,
+                    store,
                 ))
                 .unwrap()
             };
-            let warped = owned(true);
+            let warped = owned(true, None);
             assert_eq!(warped.initial, borrowed.initial);
             assert_eq!(warped.total, borrowed.total);
             assert_eq!(warped.pair, borrowed.pair);
             assert_eq!(warped.warped, borrowed.warped);
             assert_eq!(warped.grid, borrowed.grid);
             assert_eq!(warped.syn_levels, borrowed.syn_levels);
-            let unwarped = owned(false);
+            let unwarped = owned(false, None);
             assert_eq!(unwarped.pair, borrowed.pair);
             assert_eq!(unwarped.warped.grid().size(), [1, 1, 1]);
             assert_eq!(unwarped.timings.warp_s, 0.0);
+            let shelf = Shelf::with_room(2);
+            let stored = owned(false, Some(&shelf));
+            assert_eq!(stored.initial, borrowed.initial);
+            assert_eq!(stored.linear.len(), borrowed.linear.len());
+            for (s, b) in stored.linear.iter().zip(&borrowed.linear) {
+                assert_eq!(s.affine, b.affine);
+            }
+            assert_eq!(stored.pair, borrowed.pair);
+            assert_eq!(stored.syn_levels, borrowed.syn_levels);
+            let linear_levels = linear.rigid.levels() + linear.affine.levels();
+            let levels = linear_levels + small_syn().levels();
+            let images = shelf.images.borrow();
+            assert_eq!(images.len(), 2);
+            for (image, fixed) in images.iter().zip([true, false]) {
+                let again = if fixed { linear_levels } else { 0 };
+                assert_eq!(image.loads.get(), levels + again);
+                assert!(image.values.borrow().is_none());
+            }
+            drop(images);
+            for room in [0, 1] {
+                let partly = owned(false, Some(&Shelf::with_room(room)));
+                assert_eq!(partly.pair, borrowed.pair);
+            }
+        }
+    }
+
+    #[test]
+    fn stored_images_last_through_a_linear_check_and_several_syn_stages() {
+        let (fx, mv) = pair();
+        let linear = vec![small(LinearRecipe::cohort_rigid())];
+        let mut check = LinearCheck::new(&linear, ball_mask(12.0));
+        check.threshold_mm = 0.0;
+        let plan = StagePlan {
+            initial: InitialTransform::CentreOfMass,
+            linear,
+            syn: vec![small_syn(), small_syn()],
+            winsorize: Some((WINSORIZE_LOWER, WINSORIZE_UPPER)),
+            histogram_matching: true,
+            linear_check: Some(check),
+        };
+        let options = SynOptions::default();
+        let borrowed = register_stages(
+            &CpuBackend,
+            &CpuLinearEngine,
+            &plan,
+            &fx,
+            &mv,
+            Some(2.0),
+            &options,
+        )
+        .unwrap();
+        for room in [2, 1] {
+            let shelf = Shelf::with_room(room);
+            let stored = block_ready(register_stages_owned_async(
+                &CpuBackend,
+                &CpuLinearEngine,
+                &plan,
+                fx.clone(),
+                mv.clone(),
+                Some(2.0),
+                &options,
+                false,
+                Some(&shelf),
+            ))
+            .unwrap();
+            assert_eq!(stored.linear_check, borrowed.linear_check);
+            assert_eq!(stored.total, borrowed.total);
+            assert_eq!(stored.pair, borrowed.pair);
+            assert_eq!(stored.syn_levels, borrowed.syn_levels);
+            let images = shelf.images.borrow();
+            assert_eq!(images.len(), room);
+            assert!(images.iter().all(|i| i.values.borrow().is_none()));
         }
     }
 

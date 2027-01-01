@@ -234,32 +234,34 @@ pub fn prepare_channels_with(
     preprocess_channels(fixed_raw, moving_raw, winsorize, timings)
 }
 
-/// [`prepare_channels_with`] taking the images by value: an image already on the registration
-/// grid becomes its resampled raw image without a copy, and every other input is dropped once
-/// it is resampled.
-pub fn prepare_channels_owned(
-    fixed: Vec<Volume<f64>>,
-    moving: Vec<Volume<f64>>,
+type Images = Vec<Volume<f64>>;
+
+/// Checks the inputs as [`prepare_channels_with`] does and resamples them to `iso_mm`, by value:
+/// an image already on the registration grid is used without a copy, and every other input is
+/// dropped once it is resampled.
+pub(crate) fn resample_channels_owned(
+    fixed: Images,
+    moving: Images,
     iso_mm: Option<f64>,
     winsorize: Option<(f32, f32)>,
     timings: &mut RegisterTimings,
-) -> Result<PreparedChannels> {
+) -> Result<(Images, Images)> {
     check_inputs(&fixed, &moving, winsorize)?;
     let t0 = Stopwatch::start();
     let resample = |v: Volume<f64>| match iso_mm {
         Some(mm) => resample_isotropic_owned(v, mm),
         None => Ok(v),
     };
-    let fixed_raw = fixed
+    let fixed = fixed
         .into_iter()
         .map(resample)
         .collect::<Result<Vec<_>>>()?;
-    let moving_raw = moving
+    let moving = moving
         .into_iter()
         .map(resample)
         .collect::<Result<Vec<_>>>()?;
     timings.resample_s += t0.elapsed().as_secs_f64();
-    preprocess_channels(fixed_raw, moving_raw, winsorize, timings)
+    Ok((fixed, moving))
 }
 
 fn check_inputs(

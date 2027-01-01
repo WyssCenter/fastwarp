@@ -80,6 +80,7 @@ const state = {
   progressAt: 0,
   savedAt: 0,
   stalled: false,
+  workerUsed: false,
 };
 
 const diag = {
@@ -556,22 +557,38 @@ function watchStall() {
   showReport("Stall", `no progress for ${minutes} minutes during ${stageText(diag.run?.stage)}`, { tone: "warning" });
 }
 
-function zipEntries(buffer) {
-  const v = new DataView(buffer);
-  let end = buffer.byteLength - 22;
-  while (end >= 0 && v.getUint32(end, true) !== 0x06054b50) end--;
-  if (end < 0) return [];
-  const count = v.getUint16(end + 10, true);
-  let p = v.getUint32(end + 16, true);
+function readParts(parts, start, length) {
+  const out = new Uint8Array(length);
+  let at = 0;
+  for (const part of parts) {
+    const from = Math.max(start, at);
+    const to = Math.min(start + length, at + part.length);
+    if (from < to) out.set(part.subarray(from - at, to - at), from - start);
+    at += part.length;
+  }
+  return out;
+}
+
+const ZIP_END_BYTES = 22;
+
+function zipEntries(parts, total) {
+  const view = (start, length) => new DataView(readParts(parts, start, length).buffer);
+  if (total < ZIP_END_BYTES) return [];
+  const end = view(total - ZIP_END_BYTES, ZIP_END_BYTES);
+  if (end.getUint32(0, true) !== 0x06054b50) return [];
+  const count = end.getUint16(10, true);
+  const v = view(end.getUint32(16, true), end.getUint32(12, true));
   const text = new TextDecoder();
   const out = [];
+  let p = 0;
   for (let i = 0; i < count; i++) {
     const size = v.getUint32(p + 24, true);
     const nameLength = v.getUint16(p + 28, true);
     const skip = nameLength + v.getUint16(p + 30, true) + v.getUint16(p + 32, true);
     const local = v.getUint32(p + 42, true);
-    const name = text.decode(new Uint8Array(buffer, p + 46, nameLength));
-    const start = local + 30 + v.getUint16(local + 26, true) + v.getUint16(local + 28, true);
+    const name = text.decode(new Uint8Array(v.buffer, p + 46, nameLength));
+    const header = view(local, 30);
+    const start = local + 30 + header.getUint16(26, true) + header.getUint16(28, true);
     out.push({ name, size, start });
     p += 46 + skip;
   }
@@ -594,7 +611,7 @@ function finish(outcome) {
   updateButtons();
 }
 
-function onDone(zip, memory, view) {
+function onDone(parts, memory, view) {
   const elapsed = (performance.now() - state.started) / 1000;
   if (memory != null) diag.memory = memory;
   finish("ok");
@@ -602,8 +619,9 @@ function onDone(zip, memory, view) {
   hideReport();
   state.restarts = 0;
   el("fw-progress").value = 1;
-  const entries = zipEntries(zip);
-  el("fw-stage").textContent = `Done in ${clock(elapsed * 1000)} · ${entries.length} files, ${bytes(zip.byteLength)}`;
+  const zipBytes = parts.reduce((sum, part) => sum + part.length, 0);
+  const entries = zipEntries(parts, zipBytes);
+  el("fw-stage").textContent = `Done in ${clock(elapsed * 1000)}, ${entries.length} files, ${bytes(zipBytes)}`;
   el("fw-elapsed").textContent = "";
   log(`Files: ${entries.map((e) => `${e.name} (${bytes(e.size)})`).join(", ")}`);
   state.done = true;
@@ -613,7 +631,7 @@ function onDone(zip, memory, view) {
   const runEntry = entries.find((e) => e.name === "run.json");
   if (runEntry) {
     try {
-      run = JSON.parse(new TextDecoder().decode(new Uint8Array(zip, runEntry.start, runEntry.size)));
+      run = JSON.parse(new TextDecoder().decode(readParts(parts, runEntry.start, runEntry.size)));
     } catch {
       run = null;
     }
@@ -627,17 +645,17 @@ function onDone(zip, memory, view) {
   }
   if (memory) log(`WebAssembly memory of the worker: ${bytes(memory)}`);
   if (state.zipUrl) URL.revokeObjectURL(state.zipUrl);
-  state.zipUrl = URL.createObjectURL(new Blob([zip], { type: "application/zip" }));
+  state.zipUrl = URL.createObjectURL(new Blob(parts, { type: "application/zip" }));
   const link = el("fw-download");
   link.href = state.zipUrl;
   link.download = "fastwarp-registration.zip";
-  link.textContent = `Download zip (${bytes(zip.byteLength)})`;
+  link.textContent = `Download zip (${bytes(zipBytes)})`;
   link.hidden = false;
   message("");
-  log(`Done: ${bytes(zip.byteLength)} zip with ${entries.length} files.`);
+  log(`Done: ${bytes(zipBytes)} zip with ${entries.length} files.`);
   if (view) viewer.show(view);
   result("ok", {
-    zip_bytes: zip.byteLength,
+    zip_bytes: zipBytes,
     elapsed_s: elapsed,
     files: entries.map((e) => [e.name, e.size]),
     timings_s: run?.timings_s ?? null,
@@ -730,6 +748,7 @@ function engineInfo(info) {
 
 function startWorker(requestInfo = true) {
   state.worker?.terminate();
+  state.workerUsed = false;
   dropSliceRequests();
   viewer.hide();
   const url = new URL("./worker.js", import.meta.url);
@@ -810,7 +829,11 @@ async function run() {
   const { fixed, moving } = state.inputs;
   if (!fixed || !moving) return;
   el("fw-download").hidden = true;
+  el("fw-download").removeAttribute("href");
+  if (state.zipUrl) setTimeout(URL.revokeObjectURL, 5000, state.zipUrl);
+  state.zipUrl = null;
   viewer.hide();
+  if (state.workerUsed) startWorker(false);
   el("fw-progress").hidden = false;
   state.done = false;
   el("fw-log").textContent = "";
@@ -859,6 +882,7 @@ async function run() {
   diag.run.moving = movingGeometry;
   diag.run.registrationGrid = isoDims(fixedGeometry, grid === "2mm" ? 2 : 1);
   state.posted = true;
+  state.workerUsed = true;
   state.progressAt = performance.now();
   diag.run.progressAt = state.progressAt;
   state.stallTimer = setInterval(watchStall, 5000);

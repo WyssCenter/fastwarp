@@ -337,7 +337,7 @@ self.onmessage = async ({ data }) => {
     } else if (data.type === "run") {
       if (cancelRequested) throw cancelled();
       if (debug.fault === "panic" || debug.fault === "alloc") debug_fault(debug.fault, debug.at);
-      const zip = await register(
+      const parts = await register(
         new Uint8Array(data.fixed),
         new Uint8Array(data.moving),
         JSON.stringify(withDeviceMemory(data.options)),
@@ -346,8 +346,8 @@ self.onmessage = async ({ data }) => {
       if (debug.fault === "stall" && fault.armed) return;
       const view = view_info();
       postMessage(
-        { type: "done", zip: zip.buffer, memory: memoryBytes(), gpuBytes: gpuBytes(), view: view ? JSON.parse(view) : null },
-        [zip.buffer],
+        { type: "done", zip: parts, memory: memoryBytes(), gpuBytes: gpuBytes(), view: view ? JSON.parse(view) : null },
+        parts.map((part) => part.buffer),
       );
     }
   } catch (err) {

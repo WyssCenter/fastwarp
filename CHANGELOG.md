@@ -7,6 +7,18 @@
   until its garbage collector ran; they are now destroyed at once. For Rust callers, a clone of a
   buffer of a dropped `GpuImage` or `GpuField` can now be a destroyed buffer.
 
+- Fixed: the browser demo could still run out of memory on iPhones during the last SyN level of the
+  1 mm grid, above all from the second run in the same page on. The WebAssembly module now holds
+  249 MiB instead of 434 MiB at that point for the sample, and 457 MiB instead of 838 MiB at the
+  end: the prepared images wait outside it and are smoothed without a second copy, and the zip file
+  is put together outside it. Every run starts with a new WebAssembly memory. The results are
+  bit-identical. For Rust callers, `fastwarp_reg::image_store` is new,
+  `register_stages_owned_async` takes an optional store for the prepared images,
+  `LinearEngine::prepare_level_lazy`, `preprocess_volume_owned`,
+  `smooth_recursive_gaussian_owned`, `smooth_for_level_owned` and
+  `WgpuBackend::download_displacement_field_by_component` are new, and `prepare_channels_owned` is
+  gone.
+
 - Changed: a SyN stage needs about 40 % less GPU memory with one channel: 0.85 GB instead of
   1.45 GB on a 197 × 233 × 189 grid, with bit-identical results. The cross-correlation metric works
   through the grid in slabs of at most 64 slices, and fields are smoothed and composed in place. The

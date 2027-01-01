@@ -1,9 +1,9 @@
 // SPDX-FileCopyrightText: 2026 Wyss Center for Bio and Neuroengineering
 // SPDX-License-Identifier: Apache-2.0
 
-//! A zip archive in memory with stored (uncompressed) entries, for files that are compressed
-//! already (`.nii.gz`) or small. Each entry is written straight into the archive and its header
-//! completed afterwards, so no entry is held twice.
+//! A zip archive with stored (uncompressed) entries, for files that are compressed already
+//! (`.nii.gz`) or small, in memory or in another [`Archive`]. Each entry is written straight into
+//! the archive and its header completed afterwards, so no entry is held twice.
 
 use std::io::{self, Write};
 
@@ -13,6 +13,7 @@ const END_OF_CENTRAL_DIRECTORY: u32 = 0x0605_4b50;
 const VERSION: u16 = 20;
 const UTF8_NAMES: u16 = 1 << 11;
 const LOCAL_HEADER_BYTES: usize = 30;
+const LOCAL_HEADER_CRC: usize = 14;
 
 struct Entry {
     name: String,
@@ -23,17 +24,39 @@ struct Entry {
     date: u16,
 }
 
-pub struct ZipWriter {
-    buf: Vec<u8>,
+/// Where the bytes of a zip archive go.
+pub trait Archive {
+    /// The bytes written so far.
+    fn size(&self) -> usize;
+
+    /// Adds `bytes` at the end.
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()>;
+
+    /// Replaces the bytes from `at` on, all of them written before.
+    fn overwrite(&mut self, at: usize, bytes: &[u8]) -> io::Result<()>;
+}
+
+impl Archive for Vec<u8> {
+    fn size(&self) -> usize {
+        self.len()
+    }
+
+    fn append(&mut self, bytes: &[u8]) -> io::Result<()> {
+        self.extend_from_slice(bytes);
+        Ok(())
+    }
+
+    fn overwrite(&mut self, at: usize, bytes: &[u8]) -> io::Result<()> {
+        self[at..at + bytes.len()].copy_from_slice(bytes);
+        Ok(())
+    }
+}
+
+pub struct ZipWriter<A = Vec<u8>> {
+    out: A,
     entries: Vec<Entry>,
     dos_time: u16,
     dos_date: u16,
-}
-
-impl Default for ZipWriter {
-    fn default() -> Self {
-        Self::new()
-    }
 }
 
 fn too_large(what: &str) -> io::Error {
@@ -42,26 +65,16 @@ fn too_large(what: &str) -> io::Error {
     ))
 }
 
-impl ZipWriter {
-    /// An empty archive whose entries carry the time 1980-01-01 00:00.
-    pub fn new() -> Self {
+impl<A: Archive> ZipWriter<A> {
+    /// An empty archive written into the empty `out`, whose entries carry the time 1980-01-01
+    /// 00:00.
+    pub fn new(out: A) -> Self {
         Self {
-            buf: Vec::new(),
+            out,
             entries: Vec::new(),
             dos_time: 0,
             dos_date: (1 << 5) | 1,
         }
-    }
-
-    /// An empty archive like [`ZipWriter::new`] with room for `bytes` bytes, so that an archive
-    /// that stays within them is never moved while it grows; without room when that much memory
-    /// cannot be had, like [`ZipWriter::new`].
-    pub fn with_capacity(bytes: usize) -> Self {
-        let mut buf = Vec::new();
-        if buf.try_reserve_exact(bytes).is_err() {
-            return Self::new();
-        }
-        Self { buf, ..Self::new() }
     }
 
     /// Sets the modification time of the entries added after it (local time, 1980 to 2107).
@@ -88,15 +101,15 @@ impl ZipWriter {
 
     /// Starts an entry; write its content into the returned writer, then call
     /// [`EntryWriter::finish`].
-    pub fn begin(&mut self, name: &str) -> io::Result<EntryWriter<'_>> {
+    pub fn begin(&mut self, name: &str) -> io::Result<EntryWriter<'_, A>> {
         if name.is_empty() || name.len() > usize::from(u16::MAX) {
             return Err(io::Error::other(format!("invalid zip entry name {name:?}")));
         }
         if self.entries.len() >= usize::from(u16::MAX) {
             return Err(too_large("the number of entries"));
         }
-        let offset = u32::try_from(self.buf.len()).map_err(|_| too_large("the archive"))?;
-        let b = &mut self.buf;
+        let offset = u32::try_from(self.out.size()).map_err(|_| too_large("the archive"))?;
+        let b = &mut Vec::with_capacity(LOCAL_HEADER_BYTES + name.len());
         put32(b, LOCAL_HEADER);
         put16(b, VERSION);
         put16(b, UTF8_NAMES);
@@ -109,6 +122,7 @@ impl ZipWriter {
         put16(b, name.len() as u16);
         put16(b, 0);
         b.extend_from_slice(name.as_bytes());
+        self.out.append(b)?;
         Ok(EntryWriter {
             zip: self,
             name: name.to_string(),
@@ -126,9 +140,9 @@ impl ZipWriter {
     }
 
     /// Writes the central directory and returns the archive.
-    pub fn finish(mut self) -> io::Result<Vec<u8>> {
-        let start = u32::try_from(self.buf.len()).map_err(|_| too_large("the archive"))?;
-        let b = &mut self.buf;
+    pub fn finish(mut self) -> io::Result<A> {
+        let start = u32::try_from(self.out.size()).map_err(|_| too_large("the archive"))?;
+        let b = &mut Vec::new();
         for e in &self.entries {
             put32(b, CENTRAL_HEADER);
             put16(b, VERSION);
@@ -149,8 +163,8 @@ impl ZipWriter {
             put32(b, e.offset);
             b.extend_from_slice(e.name.as_bytes());
         }
-        let size = u32::try_from(b.len() - start as usize).map_err(|_| too_large("the archive"))?;
-        u32::try_from(b.len() + 22).map_err(|_| too_large("the archive"))?;
+        let size = u32::try_from(b.len()).map_err(|_| too_large("the archive"))?;
+        u32::try_from(self.out.size() + b.len() + 22).map_err(|_| too_large("the archive"))?;
         let count = self.entries.len() as u16;
         put32(b, END_OF_CENTRAL_DIRECTORY);
         put16(b, 0);
@@ -160,30 +174,33 @@ impl ZipWriter {
         put32(b, size);
         put32(b, start);
         put16(b, 0);
-        Ok(self.buf)
+        self.out.append(b)?;
+        Ok(self.out)
     }
 }
 
 /// The content of one entry, written into the archive as it comes.
-pub struct EntryWriter<'a> {
-    zip: &'a mut ZipWriter,
+pub struct EntryWriter<'a, A> {
+    zip: &'a mut ZipWriter<A>,
     name: String,
     offset: u32,
     hasher: crc32fast::Hasher,
     size: u64,
 }
 
-impl EntryWriter<'_> {
+impl<A: Archive> EntryWriter<'_, A> {
     /// Completes the entry's header with its checksum and size.
     pub fn finish(self) -> io::Result<()> {
         let size = u32::try_from(self.size).map_err(|_| too_large(&self.name))?;
-        u32::try_from(self.zip.buf.len()).map_err(|_| too_large("the archive"))?;
+        u32::try_from(self.zip.out.size()).map_err(|_| too_large("the archive"))?;
         let crc = self.hasher.finalize();
-        let at = self.offset as usize;
-        let header = &mut self.zip.buf[at..at + LOCAL_HEADER_BYTES];
-        header[14..18].copy_from_slice(&crc.to_le_bytes());
-        header[18..22].copy_from_slice(&size.to_le_bytes());
-        header[22..26].copy_from_slice(&size.to_le_bytes());
+        let mut sums = [0u8; 12];
+        sums[..4].copy_from_slice(&crc.to_le_bytes());
+        sums[4..8].copy_from_slice(&size.to_le_bytes());
+        sums[8..].copy_from_slice(&size.to_le_bytes());
+        self.zip
+            .out
+            .overwrite(self.offset as usize + LOCAL_HEADER_CRC, &sums)?;
         self.zip.entries.push(Entry {
             name: self.name,
             offset: self.offset,
@@ -196,11 +213,11 @@ impl EntryWriter<'_> {
     }
 }
 
-impl Write for EntryWriter<'_> {
+impl<A: Archive> Write for EntryWriter<'_, A> {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        self.zip.out.append(data)?;
         self.hasher.update(data);
         self.size += data.len() as u64;
-        self.zip.buf.extend_from_slice(data);
         Ok(data.len())
     }
 
@@ -289,7 +306,7 @@ pub(crate) mod tests {
 
     #[test]
     fn crc_matches_the_standard_check_value() {
-        let mut z = ZipWriter::new();
+        let mut z = ZipWriter::new(Vec::new());
         z.add("check.txt", b"123456789").unwrap();
         let b = z.finish().unwrap();
         assert_eq!(u32_at(&b, 14), 0xCBF4_3926);
@@ -298,7 +315,7 @@ pub(crate) mod tests {
     #[test]
     fn entries_read_back() {
         let big: Vec<u8> = (0..300_000u32).map(|i| (i * 7 % 251) as u8).collect();
-        let mut z = ZipWriter::new();
+        let mut z = ZipWriter::new(Vec::new());
         z.add("README.txt", b"hello\n").unwrap();
         z.add("empty", b"").unwrap();
         let mut e = z.begin("1Warp.nii.gz").unwrap();
@@ -325,14 +342,14 @@ pub(crate) mod tests {
 
     #[test]
     fn an_empty_archive_is_the_end_record_alone() {
-        let b = ZipWriter::new().finish().unwrap();
+        let b = ZipWriter::new(Vec::new()).finish().unwrap();
         assert_eq!(b.len(), 22);
         assert!(read_zip(&b).is_empty());
     }
 
     #[test]
     fn invalid_names_and_times_are_refused() {
-        let mut z = ZipWriter::new();
+        let mut z = ZipWriter::new(Vec::new());
         assert!(z.begin("").is_err());
         z.set_time(1979, 1, 1, 0, 0, 0);
         z.set_time(2026, 13, 1, 0, 0, 0);

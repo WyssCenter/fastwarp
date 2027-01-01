@@ -67,10 +67,9 @@ use crate::error::{check_cancel, invalid, Result};
 use crate::exec::block_ready;
 use crate::field_ops::{InvertParams, InvertStats, VectorField};
 use crate::grid::Grid;
+use crate::image_store::{held_channels, ImageSource, SourcePair};
 use crate::linear::SmoothCache;
-use crate::pyramid::{
-    level_virtual_grid, shrink_factors_per_dimension, smooth_for_level_cow, SigmaUnits,
-};
+use crate::pyramid::{level_virtual_grid, shrink_factors_per_dimension, SigmaUnits};
 use crate::recipe::{SynMetric, SynRecipe};
 use crate::transform::{AffineTransform, CompositePair, DisplacementField};
 use crate::volume::Volume;
@@ -581,11 +580,11 @@ impl<B: Backend> StageMasks<B> {
 
 async fn upload_smoothed<B: Backend>(
     backend: &B,
-    vol: &Volume<f64>,
+    image: ImageSource<'_>,
     sigma: f64,
     units: SigmaUnits,
 ) -> Result<B::Image> {
-    match smooth_for_level_cow(vol, sigma, units)? {
+    match image.smoothed(sigma, units)? {
         Cow::Borrowed(v) => backend.upload_image(v).await,
         Cow::Owned(v) => backend.upload_image_owned(v).await,
     }
@@ -644,7 +643,7 @@ pub async fn run_syn_from_async<B: Backend>(
     let out = Box::pin(syn_fields(
         backend,
         recipe,
-        channels,
+        &held_channels(channels),
         start,
         None,
         options.cancel,
@@ -689,7 +688,7 @@ pub async fn run_syn_cached_async<B: Backend>(
     let out = Box::pin(syn_fields(
         backend,
         recipe,
-        channels,
+        &held_channels(channels),
         SynStart::affine(initial),
         cache,
         options.cancel,
@@ -717,7 +716,7 @@ pub(crate) async fn run_syn_pair_cached_async<B: Backend>(
     let out = Box::pin(syn_fields(
         backend,
         recipe,
-        channels,
+        &held_channels(channels),
         SynStart::affine(initial),
         cache,
         options.cancel,
@@ -736,7 +735,7 @@ pub(crate) async fn run_syn_pair_cached_async<B: Backend>(
 pub(crate) async fn run_syn_stage_cached_async<B: Backend>(
     backend: &B,
     recipe: &SynRecipe,
-    channels: &[SynChannel],
+    channels: &[SourcePair<'_>],
     start: SynStart<'_>,
     options: &SynOptions<'_>,
     cache: Option<&mut SmoothCache>,
@@ -776,13 +775,13 @@ async fn collapse<B: Backend>(
 async fn syn_fields<B: Backend>(
     backend: &B,
     recipe: &SynRecipe,
-    channels: &[SynChannel],
+    channels: &[SourcePair<'_>],
     start: SynStart<'_>,
     cache: Option<&mut SmoothCache>,
     cancel: Option<&AtomicBool>,
 ) -> Result<SynFields> {
     let (forward, inverse, levels) = Box::pin(syn_device_fields(
-        backend, recipe, channels, start, cache, cancel,
+        backend, recipe, channels, start, cache, cancel, false,
     ))
     .await?;
     backend.release_idle_buffers();
@@ -799,7 +798,7 @@ async fn syn_fields<B: Backend>(
 pub(crate) async fn run_syn_last_stage_cached_async<B: Backend>(
     backend: &B,
     recipe: &SynRecipe,
-    channels: &[SynChannel],
+    channels: &[SourcePair<'_>],
     start: SynStart<'_>,
     options: &SynOptions<'_>,
     cache: Option<&mut SmoothCache>,
@@ -811,6 +810,7 @@ pub(crate) async fn run_syn_last_stage_cached_async<B: Backend>(
         start,
         cache,
         options.cancel,
+        true,
     ))
     .await?;
     backend.release_idle_buffers();
@@ -823,10 +823,11 @@ pub(crate) async fn run_syn_last_stage_cached_async<B: Backend>(
 async fn syn_device_fields<B: Backend>(
     backend: &B,
     recipe: &SynRecipe,
-    channels: &[SynChannel],
+    channels: &[SourcePair<'_>],
     start: SynStart<'_>,
     mut cache: Option<&mut SmoothCache>,
     cancel: Option<&AtomicBool>,
+    release_images: bool,
 ) -> Result<(B::Field, B::Field, Vec<SynLevelTrace>)> {
     recipe.validate()?;
     if channels.is_empty() {
@@ -879,9 +880,9 @@ async fn syn_device_fields<B: Backend>(
         let mut moving_smooth = Vec::with_capacity(channels.len());
         for (index, c) in channels.iter().enumerate() {
             let cached = match cache.as_deref_mut() {
-                Some(cache) if index == 0 && sigma > 0.0 => {
-                    cache.take(&c.fixed, &c.moving, sigma, recipe.sigma_units)
-                }
+                Some(cache) if index == 0 && sigma > 0.0 => c
+                    .volumes()
+                    .and_then(|(f, m)| cache.take(f, m, sigma, recipe.sigma_units)),
                 _ => None,
             };
             match cached {
@@ -891,11 +892,14 @@ async fn syn_device_fields<B: Backend>(
                 }
                 None => {
                     fixed_smooth
-                        .push(upload_smoothed(backend, &c.fixed, sigma, recipe.sigma_units).await?);
-                    moving_smooth.push(
-                        upload_smoothed(backend, &c.moving, sigma, recipe.sigma_units).await?,
-                    );
+                        .push(upload_smoothed(backend, c.fixed, sigma, recipe.sigma_units).await?);
+                    moving_smooth
+                        .push(upload_smoothed(backend, c.moving, sigma, recipe.sigma_units).await?);
                 }
+            }
+            if release_images && level + 1 == recipe.levels() {
+                c.fixed.release();
+                c.moving.release();
             }
         }
         let mut st = match state.take() {
@@ -1208,7 +1212,7 @@ mod tests {
         let stage = block_ready(run_syn_stage_cached_async(
             &b,
             &recipe,
-            &channels,
+            &held_channels(&channels),
             SynStart::affine(&initial),
             &options,
             None,

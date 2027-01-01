@@ -15,4 +15,6 @@ pub mod viewer;
 pub mod zip;
 
 #[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
+mod js_memory;
+#[cfg(all(target_arch = "wasm32", target_os = "unknown"))]
 mod web;

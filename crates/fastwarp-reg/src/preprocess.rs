@@ -434,6 +434,18 @@ pub fn preprocess_values(
     out_min: f64,
     out_max: f64,
 ) -> Result<Vec<f64>> {
+    let mut out = values.to_vec();
+    preprocess_in_place(&mut out, lower_quantile, upper_quantile, out_min, out_max)?;
+    Ok(out)
+}
+
+fn preprocess_in_place(
+    values: &mut [f64],
+    lower_quantile: f32,
+    upper_quantile: f32,
+    out_min: f64,
+    out_max: f64,
+) -> Result<()> {
     let (lo, hi) = quantile_window(values, lower_quantile, upper_quantile)?;
     if hi.partial_cmp(&lo) != Some(std::cmp::Ordering::Greater) {
         return Err(invalid(
@@ -443,18 +455,16 @@ pub fn preprocess_values(
     }
     let scale = (out_max - out_min) / (hi - lo);
     let shift = out_min - lo * scale;
-    Ok(values
-        .iter()
-        .map(|x| {
-            if *x < lo {
-                out_min
-            } else if *x > hi {
-                out_max
-            } else {
-                x * scale + shift
-            }
-        })
-        .collect())
+    for x in values {
+        *x = if *x < lo {
+            out_min
+        } else if *x > hi {
+            out_max
+        } else {
+            *x * scale + shift
+        };
+    }
+    Ok(())
 }
 
 /// [`preprocess_values`] on a [`Volume`], keeping its grid.
@@ -467,6 +477,24 @@ pub fn preprocess_volume(
 ) -> Result<Volume<f64>> {
     let data = preprocess_values(vol.data(), lower_quantile, upper_quantile, out_min, out_max)?;
     Volume::from_vec(*vol.grid(), data)
+}
+
+/// [`preprocess_volume`] in the memory of `vol`, with the same values.
+pub fn preprocess_volume_owned(
+    mut vol: Volume<f64>,
+    lower_quantile: f32,
+    upper_quantile: f32,
+    out_min: f64,
+    out_max: f64,
+) -> Result<Volume<f64>> {
+    preprocess_in_place(
+        vol.data_mut(),
+        lower_quantile,
+        upper_quantile,
+        out_min,
+        out_max,
+    )?;
+    Ok(vol)
 }
 
 /// The `PreprocessImage` of a stage whose argv omits `--winsorize-image-intensities`: the helper

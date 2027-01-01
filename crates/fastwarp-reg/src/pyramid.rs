@@ -40,6 +40,7 @@
 //! path for callers that need image values on the shrunk grid (SyN works on such images).
 
 use std::borrow::Cow;
+use std::ops::Range;
 
 use crate::error::{invalid, Result};
 use crate::grid::Grid;
@@ -310,14 +311,14 @@ impl Deriche {
 /// axis needs at least four voxels.
 #[cfg(test)]
 pub fn smooth_axis(vol: &Volume<f64>, axis: usize, sigma_mm: f64) -> Result<Volume<f64>> {
-    let coeffs = axis_coefficients(vol, axis, sigma_mm)?;
+    let coeffs = axis_coefficients(vol.grid(), axis, sigma_mm)?;
     let mut out = vol.data().to_vec();
     filter_axis_in_place(&mut out, vol.grid().size(), axis, &coeffs);
     Volume::from_vec(*vol.grid(), out)
 }
 
-fn axis_coefficients(vol: &Volume<f64>, axis: usize, sigma_mm: f64) -> Result<Deriche> {
-    let size = vol.grid().size();
+fn axis_coefficients(grid: &Grid, axis: usize, sigma_mm: f64) -> Result<Deriche> {
+    let size = grid.size();
     if size[axis] < 4 {
         return Err(invalid(
             "smoothing",
@@ -330,7 +331,7 @@ fn axis_coefficients(vol: &Volume<f64>, axis: usize, sigma_mm: f64) -> Result<De
     if sigma_mm.partial_cmp(&0.0) != Some(std::cmp::Ordering::Greater) {
         return Err(invalid("smoothing", "sigma must be greater than zero"));
     }
-    Deriche::zero_order(sigma_mm, vol.grid().spacing()[axis])
+    Deriche::zero_order(sigma_mm, grid.spacing()[axis])
 }
 
 struct LineScratch {
@@ -363,7 +364,7 @@ impl LineScratch {
 /// Filters every line of `data` (x fastest, `size` voxels) along `axis`, lines in parallel; each
 /// line is computed exactly as the sequential filter would.
 fn filter_axis_in_place(data: &mut [f64], size: [usize; 3], axis: usize, coeffs: &Deriche) {
-    let [nx, ny, nz] = size;
+    let [nx, ny, _] = size;
     let ln = size[axis];
     match axis {
         0 => data.par_chunks_mut(nx).for_each_init(
@@ -389,51 +390,72 @@ fn filter_axis_in_place(data: &mut [f64], size: [usize; 3], axis: usize, coeffs:
             },
         ),
         _ => {
-            let src: &[f64] = data;
-            let blocks: Vec<Vec<f64>> = (0..ny)
-                .into_par_iter()
-                .map_init(
-                    || LineScratch::new(ln),
-                    |sc, j| {
-                        let mut block = vec![0.0; nx * nz];
-                        for t in 0..nz {
-                            let row = (t * ny + j) * nx;
-                            block[t * nx..(t + 1) * nx].copy_from_slice(&src[row..row + nx]);
-                        }
-                        for i in 0..nx {
-                            for (t, l) in sc.line.iter_mut().enumerate() {
-                                *l = block[i + nx * t];
-                            }
-                            sc.filter(coeffs);
-                            for (t, r) in sc.res.iter().enumerate() {
-                                block[i + nx * t] = *r;
-                            }
-                        }
-                        block
-                    },
-                )
-                .collect();
-            data.par_chunks_mut(nx * ny)
-                .enumerate()
-                .for_each(|(t, slab)| {
-                    for (j, block) in blocks.iter().enumerate() {
-                        slab[j * nx..(j + 1) * nx].copy_from_slice(&block[t * nx..(t + 1) * nx]);
-                    }
-                });
+            let batch = Z_ROWS_PER_THREAD * rayon::current_num_threads().max(1);
+            let mut first = 0;
+            while first < ny {
+                let rows = first..(first + batch).min(ny);
+                filter_z_rows(data, size, rows.clone(), coeffs);
+                first = rows.end;
+            }
         }
     }
+}
+
+const Z_ROWS_PER_THREAD: usize = 8;
+
+fn filter_z_rows(data: &mut [f64], size: [usize; 3], rows: Range<usize>, coeffs: &Deriche) {
+    let [nx, ny, nz] = size;
+    let src: &[f64] = data;
+    let blocks: Vec<Vec<f64>> = rows
+        .clone()
+        .into_par_iter()
+        .map_init(
+            || LineScratch::new(nz),
+            |sc, j| {
+                let mut block = vec![0.0; nx * nz];
+                for t in 0..nz {
+                    let row = (t * ny + j) * nx;
+                    block[t * nx..(t + 1) * nx].copy_from_slice(&src[row..row + nx]);
+                }
+                for i in 0..nx {
+                    for (t, l) in sc.line.iter_mut().enumerate() {
+                        *l = block[i + nx * t];
+                    }
+                    sc.filter(coeffs);
+                    for (t, r) in sc.res.iter().enumerate() {
+                        block[i + nx * t] = *r;
+                    }
+                }
+                block
+            },
+        )
+        .collect();
+    data.par_chunks_mut(nx * ny)
+        .enumerate()
+        .for_each(|(t, slab)| {
+            for (j, block) in rows.clone().zip(&blocks) {
+                slab[j * nx..(j + 1) * nx].copy_from_slice(&block[t * nx..(t + 1) * nx]);
+            }
+        });
 }
 
 /// ITK `SmoothingRecursiveGaussianImageFilter` with a per-axis sigma in millimetres: the axes
 /// are filtered in the order z, x, y.
 pub fn smooth_recursive_gaussian(vol: &Volume<f64>, sigma_mm: Vec3) -> Result<Volume<f64>> {
-    let size = vol.grid().size();
-    let mut out = vol.data().to_vec();
+    smooth_recursive_gaussian_owned(vol.clone(), sigma_mm)
+}
+
+/// [`smooth_recursive_gaussian`] in the memory of `vol`, with the same values.
+pub fn smooth_recursive_gaussian_owned(
+    mut vol: Volume<f64>,
+    sigma_mm: Vec3,
+) -> Result<Volume<f64>> {
+    let grid = *vol.grid();
     for axis in [2usize, 0, 1] {
-        let coeffs = axis_coefficients(vol, axis, sigma_mm[axis])?;
-        filter_axis_in_place(&mut out, size, axis, &coeffs);
+        let coeffs = axis_coefficients(&grid, axis, sigma_mm[axis])?;
+        filter_axis_in_place(vol.data_mut(), grid.size(), axis, &coeffs);
     }
-    Volume::from_vec(*vol.grid(), out)
+    Ok(vol)
 }
 
 /// The per-axis sigma in millimetres of a level: `sigma * spacing` for [`SigmaUnits::Voxels`]
@@ -450,6 +472,19 @@ pub fn sigma_mm_per_axis(sigma: f64, units: SigmaUnits, spacing: Vec3) -> Vec3 {
 /// [`sigma_mm_per_axis`] (the spacing of `vol` itself).
 pub fn smooth_for_level(vol: &Volume<f64>, sigma: f64, units: SigmaUnits) -> Result<Volume<f64>> {
     smooth_for_level_cow(vol, sigma, units).map(Cow::into_owned)
+}
+
+/// [`smooth_for_level`] in the memory of `vol`, with the same values.
+pub fn smooth_for_level_owned(
+    vol: Volume<f64>,
+    sigma: f64,
+    units: SigmaUnits,
+) -> Result<Volume<f64>> {
+    if sigma <= 0.0 {
+        return Ok(vol);
+    }
+    let sigma_mm = sigma_mm_per_axis(sigma, units, vol.grid().spacing());
+    smooth_recursive_gaussian_owned(vol, sigma_mm)
 }
 
 pub fn smooth_for_level_cow(
@@ -472,6 +507,56 @@ mod tests {
 
     fn grid(size: [usize; 3], spacing: Vec3, origin: Vec3) -> Grid {
         Grid::new(size, spacing, origin, IDENTITY3).unwrap()
+    }
+
+    fn speckle(size: [usize; 3]) -> Volume<f64> {
+        let g = grid(size, [1.0, 1.2, 0.9], [3.0, -4.0, 5.0]);
+        let data = (0..g.num_voxels())
+            .map(|i| ((i * 2654435761) % 1009) as f64 / 1009.0)
+            .collect();
+        Volume::from_vec(g, data).unwrap()
+    }
+
+    fn lines_one_by_one(vol: &Volume<f64>, sigma_mm: Vec3) -> Vec<f64> {
+        let size = vol.grid().size();
+        let strides = [1, size[0], size[0] * size[1]];
+        let mut data = vol.data().to_vec();
+        for axis in [2usize, 0, 1] {
+            let coeffs = axis_coefficients(vol.grid(), axis, sigma_mm[axis]).unwrap();
+            let mut sc = LineScratch::new(size[axis]);
+            for start in 0..data.len() {
+                if !(start / strides[axis]).is_multiple_of(size[axis]) {
+                    continue;
+                }
+                for (t, l) in sc.line.iter_mut().enumerate() {
+                    *l = data[start + t * strides[axis]];
+                }
+                sc.filter(&coeffs);
+                for (t, r) in sc.res.iter().enumerate() {
+                    data[start + t * strides[axis]] = *r;
+                }
+            }
+        }
+        data
+    }
+
+    #[test]
+    fn smoothing_in_place_gives_every_line_filtered_on_its_own() {
+        let sigma = [1.5, 2.0, 1.1];
+        for size in [[7, 5, 6], [9, 300, 5], [6, 17, 11]] {
+            let vol = speckle(size);
+            let expected = lines_one_by_one(&vol, sigma);
+            let copied = smooth_recursive_gaussian(&vol, sigma).unwrap();
+            assert!(copied.data() == expected, "{size:?}");
+            let single = rayon::ThreadPoolBuilder::new()
+                .num_threads(1)
+                .build()
+                .unwrap();
+            let owned = single
+                .install(|| smooth_recursive_gaussian_owned(vol, sigma))
+                .unwrap();
+            assert!(owned.data() == expected, "{size:?}");
+        }
     }
 
     #[test]

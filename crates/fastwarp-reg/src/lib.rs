@@ -43,6 +43,7 @@ mod exec;
 pub mod field_ops;
 mod fs_write;
 pub mod grid;
+pub mod image_store;
 pub mod init;
 pub mod interp;
 pub mod jlf;
