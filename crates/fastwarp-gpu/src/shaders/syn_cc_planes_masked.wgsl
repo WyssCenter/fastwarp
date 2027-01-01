@@ -29,7 +29,7 @@ struct P {
     n: u32,
     shift_f: f32,
     shift_m: f32,
-    pad: u32,
+    first: u32,
 }
 
 @group(0) @binding(0) var<storage, read> fix: array<f32>;
@@ -52,9 +52,9 @@ fn k_cc_planes_masked(
     if (i >= p.n) {
         return;
     }
-    let v = valid[i];
-    let a = (fix[i] - p.shift_f) * v;
-    let b = (mov[i] - p.shift_m) * v;
+    let v = valid[p.first + i];
+    let a = (fix[p.first + i] - p.shift_f) * v;
+    let b = (mov[p.first + i] - p.shift_m) * v;
     p_a[i] = a;
     p_b[i] = b;
     p_aa[i] = a * a;

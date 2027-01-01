@@ -378,7 +378,8 @@ impl<'a> Probes<'a> {
             other_stride,
             radius: r,
             planes: 6,
-            pad: [0; 3],
+            src_base: 0,
+            pad: [0; 2],
         };
         let u_bx = ctx.uniform("cc box x", &box_params(g.nx, 1, 0))?;
         let u_by = ctx.uniform("cc box y", &box_params(g.ny, g.nx, g.nx * g.ny))?;

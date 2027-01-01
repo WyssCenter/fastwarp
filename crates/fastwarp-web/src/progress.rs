@@ -542,6 +542,14 @@ impl<B: Backend, E: Sync> Backend for Observed<'_, B, E> {
         self.backend.compose(displacement, warping).await
     }
 
+    async fn compose_into(
+        &self,
+        displacement: &Self::Field,
+        warping: Self::Field,
+    ) -> Result<Self::Field> {
+        self.backend.compose_into(displacement, warping).await
+    }
+
     async fn invert(
         &self,
         field: &Self::Field,

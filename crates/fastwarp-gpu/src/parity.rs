@@ -654,9 +654,18 @@ pub async fn check_all_async(gpu: &WgpuBackend, case: &Case) -> RegResult<Vec<Op
     let cb_ = cpu.upload_field(&big)?;
     let gc = gpu.compose(&gf, &gb_).await?;
     let cc = cpu.compose(&cf, &cb_)?;
+    let into = gpu.compose_into(&gf, gpu.copy_field(&gb_).await?).await?;
+    let into = flatten(&gpu.download_field(&into).await?);
     out.push(compare(
         "compose",
         &flatten(&gpu.download_field(&gc).await?),
+        &flatten(&cc),
+        tol::COMPOSE,
+        String::new(),
+    ));
+    out.push(compare(
+        "compose_into",
+        &into,
         &flatten(&cc),
         tol::COMPOSE,
         String::new(),

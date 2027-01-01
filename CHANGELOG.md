@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- Fixed: the browser demo ran out of memory at the last SyN level of the 1 mm grid on iPhones, and
+  the browser closed the page. GPU buffers that FastWarp had freed stayed allocated in the browser
+  until its garbage collector ran; they are now destroyed at once. For Rust callers, a clone of a
+  buffer of a dropped `GpuImage` or `GpuField` can now be a destroyed buffer.
+
+- Changed: a SyN stage needs about 40 % less GPU memory with one channel: 0.85 GB instead of
+  1.45 GB on a 197 × 233 × 189 grid, with bit-identical results. The cross-correlation metric works
+  through the grid in slabs of at most 64 slices, and fields are smoothed and composed in place. The
+  finest level needs more GPU time for it, about 30 % on an Intel Arc 140V at 1 mm; a whole SyN
+  stage took about 5 % longer there. The capacity check counts the smaller need, so larger grids fit
+  the same GPU. For Rust callers,
+  `Backend::compose_into` is new.
+
+- Changed: in the browser demo, *Load sample data* stands above the two image fields, and the
+  diagnostic report holds the size of the GPU buffers in use and their peak.
+
 - Fixed: `python -m benchmarks.accuracy fetch` stopped with a SHA-256 mismatch for SNSX, LHSCPD and
   IXI since TemplateFlow replaced the MNI 2009c T1w image on 2026-12-15. The template is now
   downloaded in the exact file version that the published results used.

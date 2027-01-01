@@ -11,7 +11,7 @@ struct BoxParams {
     other_stride: u32,
     radius: u32,
     planes: u32,
-    pad0: u32,
+    src_base: u32,
     pad1: u32,
     pad2: u32,
 }
@@ -39,7 +39,7 @@ fn k_box_x(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id) w:
             let i = i32(i0 + k) - i32(r);
             var v = 0.0;
             if (i >= 0 && i < i32(b.nx)) {
-                v = src[pb + u32(i)];
+                v = src[b.src_base + pb + u32(i)];
             }
             tile_x[p * XW + k] = v;
         }
@@ -70,7 +70,7 @@ fn k_box_yz(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id) w
             let a = i32(seg0 + row) - i32(r);
             var v = 0.0;
             if (x < b.nx && a >= 0 && a < i32(b.axis_len)) {
-                v = src[pb + u32(a) * b.axis_stride + x];
+                v = src[b.src_base + pb + u32(a) * b.axis_stride + x];
             }
             tile_yz[row * 32u + l.x] = v;
         }

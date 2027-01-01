@@ -30,7 +30,7 @@ struct P {
     n: u32,
     pad0: u32,
     pad1: u32,
-    pad2: u32,
+    first: u32,
 }
 
 const REL: f32 = 1e-6;
@@ -55,7 +55,7 @@ fn k_cc_stats_masked(
         return;
     }
     let cn = s_n[i];
-    if (valid[i] == 0.0 || cn <= 0.0) {
+    if (valid[p.first + i] == 0.0 || cn <= 0.0) {
         s_a[i] = 0.0;
         s_b[i] = 0.0;
         s_aa[i] = 0.0;

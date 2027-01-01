@@ -215,16 +215,17 @@ program:
 ### Ownership and memory
 
 - A buffer the backend allocated belongs to the backend's buffer pool. When its image or field is
-  dropped, it returns to the pool and is reused for other data, so a clone of it must not be used
-  after that.
+  dropped, it returns to the pool and is reused for other data or destroyed, so a clone of it must
+  not be used after that.
 - A wrapped buffer belongs to its image or field and never enters the pool. Dropping the image or
-  field drops its handle; wgpu frees the memory once the program's own clones are gone too.
+  field drops its handle and does not destroy the buffer. Natively wgpu frees the memory once the
+  program's own clones are gone too; in a browser only `wgpu::Buffer::destroy` frees it at once.
 - `WgpuBackend::allocated_bytes`, `peak_allocated_bytes` and the capacity plans of
   `fastwarp_gpu::capacity` count the pool only, so a program budgets for its wrapped buffers
   itself.
 - Operations that work in place (`scale`, `axpy`) write into the buffer of the field they are
-  given, wrapped or not. Operations that take a field by value (`smooth_field`, `invert`,
-  `invert_pair`) may write into that field and return it, or return a pooled buffer and drop it.
+  given, wrapped or not. Operations that take a field by value (`smooth_field`,
+  `compose_into`, `invert`, `invert_pair`) may write into that field and return it, or return a pooled buffer and drop it.
   Results computed from a borrowed field or image, such as a composition or a warped image, are
   new pooled buffers.
 - The CC metric subtracts the most frequent intensity of an image when the image is uploaded, for

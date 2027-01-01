@@ -103,18 +103,22 @@ voxels of the registration grid ({func}`~fastwarp.iso_grid_dims`) and on the num
 
 | Channels | Bytes per voxel of the registration grid |
 | --- | --- |
-| 1 | 168 |
-| 2 | 188 |
-| 3 | 208 |
-| 4 | 228 |
+| 1 | 90 |
+| 2 | 130 |
+| 3 | 146 |
+| 4 | 162 |
+
+The window sums of the {term}`cross-correlation` metric come on top. The engine computes them for at
+most 64 slices at a time, so they need 24 bytes per voxel of at most 64 slices of the grid, whatever
+the number of channels: 8 bytes per voxel of a grid with 182 slices.
 
 These figures come from the engine's {term}`capacity check` (`crates/fastwarp-gpu/src/capacity.rs`),
 which bounds the measured peak allocation of a SyN run. The check adds what the coarser SyN
 levels leave allocated: the buffers of a level that are each under 1 MiB (the whole level on a
 small grid, otherwise its images or only its reduction partials), all of a level that runs after
 a larger one, and the last displacement field resampled from the previous level. It also adds
-0.6 MB that the GPU's start-up check keeps. That adds about 16 % on a 56 × 64 × 48 grid and
-under 2 % on a 1 mm head. 1 GiB is 1024³ bytes. If a moving image has more voxels than
+0.6 MB that the GPU's start-up check keeps. That adds about 13 % on a 56 × 64 × 48 grid and
+under 3 % on a 1 mm head. 1 GiB is 1024³ bytes. If a moving image has more voxels than
 the fixed image at the same spacing, each extra voxel adds 4 bytes per channel. In addition, the
 largest single buffer, the displacement field at 12 bytes per voxel, must fit the device's limit
 on one storage buffer.
@@ -132,39 +136,38 @@ For the 1 mm MNI template that ANTsPy ships (182 × 218 × 182 voxels), at three
 
 | `iso_mm` | Grid | Voxels | 1 channel | 2 channels |
 | --- | --- | --- | --- | --- |
-| 2.0 | 91 × 109 × 91 | 0.9 million | 0.15 GiB | 0.17 GiB |
-| 1.0 | 182 × 218 × 182 | 7.2 million | 1.15 GiB | 1.29 GiB |
-| 0.5 | 363 × 435 × 363 | 57.3 million | 9.06 GiB | 10.12 GiB |
+| 2.0 | 91 × 109 × 91 | 0.9 million | 0.10 GiB | 0.14 GiB |
+| 1.0 | 182 × 218 × 182 | 7.2 million | 0.69 GiB | 0.96 GiB |
+| 0.5 | 363 × 435 × 363 | 57.3 million | 5.15 GiB | 7.29 GiB |
 
 The `mni-0.5mm` size of [`fastwarp bench`](../cli.md#bench), 364 × 436 × 364 voxels, is a
 synthetic volume with the MNI field of view, not this template's grid, so its memory need is
 close to the last row but not equal to it.
 
-Every further channel adds about as much again as the second: the capacity plan counts 20 bytes
-per voxel of the grid for each, about 0.14 GiB at 1 mm and 1.1 GiB at 0.5 mm. These are figures
+Every channel after the second adds less than the second, which also needs two more displacement
+fields: the capacity plan counts 16 bytes per voxel of the grid for each, about 0.11 GiB at 1 mm and
+0.86 GiB at 0.5 mm. These are figures
 from the model, not measurements per grid; the GPU test suite checks that the plan stays above
 the measured peak for one to four channels.
 
 [Masks](normalization.md#masks) add to a SyN stage: each mask stays on its own grid, at 4 bytes
-per mask voxel, and each level needs the image of the voxels inside both masks and one more
-window plane with its sum, which the plan counts as 13 bytes per voxel of the grid. With both
-masks on the grid of a 96³ test run, the measured peak grew by 21.5 bytes per voxel (8 of them the
-two masks), and the plan by 22.6. At 1 mm on this template, two masks on the template's grid add
-about 0.14 GiB.
+per mask voxel, and each level needs the image of the voxels inside both masks, which the plan
+counts as 5 bytes per voxel of the grid, and one more window sum, 4 bytes per voxel of at most 64
+slices. With both masks on the grid of a 96³ test run, the measured peak grew by 15.7 bytes per
+voxel (8 of them the two masks), and the plan by 16.8. At 1 mm on this template, two masks on the
+template's grid add about 0.10 GiB.
 
 [Several SyN stages](recipes.md#several-syn-stages) are checked one by one, because the engine
 frees its idle buffers before each SyN stage: the plan is that of the stage that needs the most,
 with only the masks it uses. Every SyN stage after the first also keeps the field of the earlier
 SyN stages on the registration grid, which the plan counts as 12 bytes per voxel. On a 96³ test
-run, a second SyN stage raised the measured peak by 3.8 to 6.8 bytes per voxel over one stage
+run, a second SyN stage raised the measured peak by 5.5 to 9.0 bytes per voxel over one stage
 (it starts with fewer idle buffers than the first), and the plan stayed above the measured peak
 for one and two channels, with and without masks. At 1 mm on this template the second stage
 adds at most about 0.08 GiB.
 
 With the 1 GiB reserve, a 1 mm registration of one channel on this template needs a discrete
-GPU that reports a little over 2.1 GiB of free memory. On a 2 GB NVIDIA Quadro K620, a
-two-channel registration on a 1 mm grid was refused, and a one-channel one ran only with
-`FASTWARP_GPU_MEMORY_BUDGET_MB=1900` (1.86 GiB).
+GPU that reports about 1.7 GiB of free memory.
 
 ## Check before you run
 

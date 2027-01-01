@@ -38,6 +38,10 @@ struct P {
     o1: vec4<f32>,
     o2: vec4<f32>,
     sp: vec4<f32>,
+    first_z: u32,
+    lead_z: u32,
+    count_base: u32,
+    pad3: u32,
 }
 
 const EPS: f32 = 2.220446e-16;
@@ -63,22 +67,24 @@ fn probe_gradient(c: vec3<f32>, o: vec3<f32>, spacing: f32) -> f32 {
 
 @compute @workgroup_size(8, 8, 4)
 fn k_cc_deriv_masked(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x < p.nx && id.y < p.ny && id.z < p.nz) {
-        let i = id.x + p.nx * (id.y + p.ny * id.z);
-        let sff = s_ff[i];
-        let smm = s_mm[i];
-        let sfm = s_fm[i];
+    let z = id.z + p.first_z;
+    if (id.x < p.nx && id.y < p.ny && z < p.nz) {
+        let i = id.x + p.nx * (id.y + p.ny * z);
+        let s = id.x + p.nx * (id.y + p.ny * (id.z + p.lead_z));
+        let sff = s_ff[s];
+        let smm = s_mm[s];
+        let sfm = s_fm[s];
         var d = vec3<f32>(0.0);
         let den = sff * smm;
         if (sff > EPS && smm > EPS) {
-            var fi = fix[i] - m_a[i];
-            var mi = src[i] - m_b[i];
+            var fi = fix[i] - m_a[s];
+            var mi = src[i] - m_b[s];
             if (p.shift_f != 0.0 || p.shift_m != 0.0) {
-                fi = (fix[i] - p.shift_f) - m_a[i];
-                mi = (src[i] - p.shift_m) - m_b[i];
+                fi = (fix[i] - p.shift_f) - m_a[s];
+                mi = (src[i] - p.shift_m) - m_b[s];
             }
             let coeff = 2.0 * sfm / den * (fi - sfm / smm * mi);
-            let c = vec3<f32>(id);
+            let c = vec3<f32>(vec3<u32>(id.xy, z));
             let g = vec3<f32>(
                 probe_gradient(c, p.o0.xyz, p.sp.x),
                 probe_gradient(c, p.o1.xyz, p.sp.y),

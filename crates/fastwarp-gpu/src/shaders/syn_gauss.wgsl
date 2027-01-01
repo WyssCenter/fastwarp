@@ -13,11 +13,11 @@ struct P {
     tap_off: u32,
     fin: u32,
     pad0: u32,
-    pad1: u32,
+    src_base: u32,
     w1: f32,
     w2: f32,
-    pad2: f32,
-    pad3: f32,
+    orig_base: u32,
+    pad1: u32,
 }
 
 @group(0) @binding(0) var<storage, read> src: array<f32>;
@@ -45,21 +45,19 @@ fn k_gauss_axis(@builtin(global_invocation_id) id: vec3<u32>) {
     if (p.fin != 0u) {
         boundary = id.x == 0u || id.y == 0u || id.z == 0u || id.x == p.nx - 1u || id.y == p.ny - 1u || id.z == p.nz - 1u;
     }
-    for (var k = 0u; k < 3u; k = k + 1u) {
-        var res = 0.0;
-        if (!boundary) {
-            var acc = 0.0;
-            for (var t = 0u; t < taps_n; t = t + 1u) {
-                let q = clamp(i32(pos) + i32(t) - i32(p.radius), 0, last);
-                acc = acc + taps[p.tap_off + t] * src[k * p.n + base + u32(q) * p.stride];
-            }
-            res = acc;
-            if (p.fin != 0u) {
-                res = acc * p.w1 + orig[k * p.n + i] * p.w2;
-            }
+    var res = 0.0;
+    if (!boundary) {
+        var acc = 0.0;
+        for (var t = 0u; t < taps_n; t = t + 1u) {
+            let q = clamp(i32(pos) + i32(t) - i32(p.radius), 0, last);
+            acc = acc + taps[p.tap_off + t] * src[p.src_base + base + u32(q) * p.stride];
         }
-        dst[k * p.n + i] = res;
+        res = acc;
+        if (p.fin != 0u) {
+            res = acc * p.w1 + orig[p.orig_base + i] * p.w2;
+        }
     }
+    dst[i] = res;
 }
 
 const TILE_X: u32 = 256u;
@@ -88,24 +86,21 @@ fn k_gauss_x(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id) 
     if (p.fin != 0u) {
         boundary = x == 0u || w.y == 0u || w.z == 0u || x == p.nx - 1u || w.y == p.ny - 1u || w.z == p.nz - 1u;
     }
-    for (var k = 0u; k < 3u; k = k + 1u) {
-        for (var j = l.x; j < width; j = j + TILE_X) {
-            let q = clamp(i32(x0 + j) - i32(r), 0, i32(p.nx) - 1);
-            tile_x[j] = src[k * p.n + line_base + u32(q)];
-        }
-        workgroupBarrier();
-        if (x < p.nx) {
-            var res = 0.0;
-            if (!boundary) {
-                var acc = 0.0;
-                for (var t = 0u; t < taps_n; t = t + 1u) {
-                    acc = acc + taps[p.tap_off + t] * tile_x[l.x + t];
-                }
-                res = gauss_finish(acc, k * p.n + line_base + x);
+    for (var j = l.x; j < width; j = j + TILE_X) {
+        let q = clamp(i32(x0 + j) - i32(r), 0, i32(p.nx) - 1);
+        tile_x[j] = src[p.src_base + line_base + u32(q)];
+    }
+    workgroupBarrier();
+    if (x < p.nx) {
+        var res = 0.0;
+        if (!boundary) {
+            var acc = 0.0;
+            for (var t = 0u; t < taps_n; t = t + 1u) {
+                acc = acc + taps[p.tap_off + t] * tile_x[l.x + t];
             }
-            dst[k * p.n + line_base + x] = res;
+            res = gauss_finish(acc, p.orig_base + line_base + x);
         }
-        workgroupBarrier();
+        dst[line_base + x] = res;
     }
 }
 
@@ -117,41 +112,38 @@ fn k_gauss_yz(@builtin(local_invocation_id) l: vec3<u32>, @builtin(workgroup_id)
     let line_base = w.z * p.pad0;
     let rows = SEG + 2u * r;
     let taps_n = 2u * r + 1u;
-    for (var k = 0u; k < 3u; k = k + 1u) {
-        for (var row = l.y; row < rows; row = row + 8u) {
-            let a = clamp(i32(seg0 + row) - i32(r), 0, i32(p.len) - 1);
-            var v = 0.0;
-            if (x < p.nx) {
-                v = src[k * p.n + line_base + u32(a) * p.stride + x];
-            }
-            tile_yz[row * 32u + l.x] = v;
+    for (var row = l.y; row < rows; row = row + 8u) {
+        let a = clamp(i32(seg0 + row) - i32(r), 0, i32(p.len) - 1);
+        var v = 0.0;
+        if (x < p.nx) {
+            v = src[p.src_base + line_base + u32(a) * p.stride + x];
         }
-        workgroupBarrier();
-        for (var o = l.y; o < SEG; o = o + 8u) {
-            let a = seg0 + o;
-            if (x < p.nx && a < p.len) {
-                let i = line_base + a * p.stride + x;
-                var y = a;
-                var z = w.z;
-                if (p.axis == 2u) {
-                    y = w.z;
-                    z = a;
-                }
-                var boundary = false;
-                if (p.fin != 0u) {
-                    boundary = x == 0u || y == 0u || z == 0u || x == p.nx - 1u || y == p.ny - 1u || z == p.nz - 1u;
-                }
-                var res = 0.0;
-                if (!boundary) {
-                    var acc = 0.0;
-                    for (var t = 0u; t < taps_n; t = t + 1u) {
-                        acc = acc + taps[p.tap_off + t] * tile_yz[(o + t) * 32u + l.x];
-                    }
-                    res = gauss_finish(acc, k * p.n + i);
-                }
-                dst[k * p.n + i] = res;
+        tile_yz[row * 32u + l.x] = v;
+    }
+    workgroupBarrier();
+    for (var o = l.y; o < SEG; o = o + 8u) {
+        let a = seg0 + o;
+        if (x < p.nx && a < p.len) {
+            let i = line_base + a * p.stride + x;
+            var y = a;
+            var z = w.z;
+            if (p.axis == 2u) {
+                y = w.z;
+                z = a;
             }
+            var boundary = false;
+            if (p.fin != 0u) {
+                boundary = x == 0u || y == 0u || z == 0u || x == p.nx - 1u || y == p.ny - 1u || z == p.nz - 1u;
+            }
+            var res = 0.0;
+            if (!boundary) {
+                var acc = 0.0;
+                for (var t = 0u; t < taps_n; t = t + 1u) {
+                    acc = acc + taps[p.tap_off + t] * tile_yz[(o + t) * 32u + l.x];
+                }
+                res = gauss_finish(acc, p.orig_base + i);
+            }
+            dst[i] = res;
         }
-        workgroupBarrier();
     }
 }

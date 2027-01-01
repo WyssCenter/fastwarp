@@ -337,8 +337,8 @@ async fn mattes_pair<B: Backend>(
 async fn side_updates<B: Backend>(
     backend: &B,
     recipe: &SynRecipe,
-    fixed_mid: &[B::Image],
-    moving_mid: &[B::Image],
+    fixed_mid: Vec<B::Image>,
+    moving_mid: Vec<B::Image>,
     masks: &LevelMasks<B>,
 ) -> Result<(SideUpdate<B>, SideUpdate<B>)> {
     let channels = fixed_mid.len();
@@ -347,15 +347,15 @@ async fn side_updates<B: Backend>(
     let mut fixed_side = SideAccumulator::<B>::new(channels);
     let mut moving_side = SideAccumulator::<B>::new(channels);
     let valid = masks.valid.as_ref();
-    for c in 0..channels {
-        let (fixed, moving, radius) = (&fixed_mid[c], &moving_mid[c], recipe.cc_radius);
+    for (c, (fixed, moving)) in fixed_mid.into_iter().zip(moving_mid).enumerate() {
+        let radius = recipe.cc_radius;
         let (((fixed_value, fixed_derivative), (moving_value, moving_derivative)), norms) =
             match (recipe.metric(c), channels == 1, valid) {
                 (SynMetric::Mattes, single, _) => {
                     mattes_pair(
                         backend,
-                        fixed,
-                        moving,
+                        &fixed,
+                        &moving,
                         masks.mattes(),
                         recipe.mi_bins,
                         single,
@@ -364,29 +364,30 @@ async fn side_updates<B: Backend>(
                 }
                 (SynMetric::Cc, true, None) => (
                     backend
-                        .cc_value_derivative_pair(fixed, moving, radius)
+                        .cc_value_derivative_pair(&fixed, &moving, radius)
                         .await?,
                     None,
                 ),
                 (SynMetric::Cc, true, Some(valid)) => (
                     backend
-                        .cc_value_derivative_pair_masked(fixed, moving, valid, radius)
+                        .cc_value_derivative_pair_masked(&fixed, &moving, valid, radius)
                         .await?,
                     None,
                 ),
                 (SynMetric::Cc, false, None) => {
                     let (pair, norms) = backend
-                        .cc_value_derivative_pair_with_norms(fixed, moving, radius)
+                        .cc_value_derivative_pair_with_norms(&fixed, &moving, radius)
                         .await?;
                     (pair, Some(norms))
                 }
                 (SynMetric::Cc, false, Some(valid)) => {
                     let (pair, norms) = backend
-                        .cc_value_derivative_pair_masked_with_norms(fixed, moving, valid, radius)
+                        .cc_value_derivative_pair_masked_with_norms(&fixed, &moving, valid, radius)
                         .await?;
                     (pair, Some(norms))
                 }
             };
+        drop((fixed, moving));
         fixed_side
             .add(
                 backend,
@@ -426,9 +427,8 @@ async fn update_total_field<B: Backend>(
     field: B::Field,
     inverse: B::Field,
 ) -> Result<(B::Field, B::Field, InvertStats, InvertStats)> {
-    let composed = backend.compose(&update, &field).await?;
+    let composed = backend.compose_into(&update, field).await?;
     drop(update);
-    drop(field);
     let tmp = backend
         .smooth_field(composed, recipe.total_field_variance)
         .await?;
@@ -785,7 +785,9 @@ async fn syn_fields<B: Backend>(
         backend, recipe, channels, start, cache, cancel,
     ))
     .await?;
+    backend.release_idle_buffers();
     let warp = backend.download_field(&forward).await?;
+    drop(forward);
     let inverse_warp = backend.download_field(&inverse).await?;
     Ok(SynFields {
         warp,
@@ -811,6 +813,7 @@ pub(crate) async fn run_syn_last_stage_cached_async<B: Backend>(
         options.cancel,
     ))
     .await?;
+    backend.release_idle_buffers();
     let warp = backend.download_displacement_field(&forward).await?;
     drop(forward);
     let inverse_warp = backend.download_displacement_field(&inverse).await?;
@@ -964,7 +967,7 @@ async fn syn_device_fields<B: Backend>(
                 )
                 .await?;
             let (fixed_side, moving_side) =
-                side_updates(backend, recipe, &fixed_mid, &moving_mid, &level_masks).await?;
+                side_updates(backend, recipe, fixed_mid, moving_mid, &level_masks).await?;
             drop(level_masks);
             let State {
                 f2m,
@@ -1010,11 +1013,18 @@ async fn syn_device_fields<B: Backend>(
         state = Some(st);
     }
     let st = state.ok_or_else(|| invalid("syn", "no levels were run"))?;
-    let forward = backend.compose(&st.m2m_inv, &st.f2m).await?;
-    let inverse = backend.compose(&st.f2m_inv, &st.m2m).await?;
+    let State {
+        f2m,
+        f2m_inv,
+        m2m,
+        m2m_inv,
+    } = st;
+    let forward = backend.compose_into(&m2m_inv, f2m).await?;
+    drop(m2m_inv);
+    let inverse = backend.compose_into(&f2m_inv, m2m).await?;
+    drop(f2m_inv);
     let (forward, inverse) = match (prior, start.prior) {
         (Some(w), Some(p)) => {
-            drop(st);
             drop(masks);
             collapse(backend, w, &p.inverse_warp, forward, inverse).await?
         }

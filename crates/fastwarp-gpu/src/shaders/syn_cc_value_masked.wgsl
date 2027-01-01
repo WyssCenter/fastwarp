@@ -38,6 +38,10 @@ struct P {
     o1: vec4<f32>,
     o2: vec4<f32>,
     sp: vec4<f32>,
+    first_z: u32,
+    lead_z: u32,
+    count_base: u32,
+    pad3: u32,
 }
 
 const EPS: f32 = 2.220446e-16;
@@ -62,12 +66,14 @@ fn k_cc_value_masked(
 ) {
     var val = 0.0;
     var num = 0.0;
-    if (id.x < p.nx && id.y < p.ny && id.z < p.nz) {
-        let i = id.x + p.nx * (id.y + p.ny * id.z);
+    let z = id.z + p.first_z;
+    if (id.x < p.nx && id.y < p.ny && z < p.nz) {
+        let i = id.x + p.nx * (id.y + p.ny * z);
+        let s = id.x + p.nx * (id.y + p.ny * (id.z + p.lead_z));
         if (valid[i] != 0.0) {
-            let sff = s_ff[i];
-            let smm = s_mm[i];
-            let sfm = s_fm[i];
+            let sff = s_ff[s];
+            let smm = s_mm[s];
+            let sfm = s_fm[s];
             var cc = 1.0;
             let den = sff * smm;
             if (abs(den) > EPS) {
@@ -80,16 +86,16 @@ fn k_cc_value_masked(
     sh[li] = val;
     shn[li] = num;
     workgroupBarrier();
-    for (var s = 128u; s > 0u; s = s >> 1u) {
-        if (li < s) {
-            sh[li] = sh[li] + sh[li + s];
-            shn[li] = shn[li] + shn[li + s];
+    for (var h = 128u; h > 0u; h = h >> 1u) {
+        if (li < h) {
+            sh[li] = sh[li] + sh[li + h];
+            shn[li] = shn[li] + shn[li + h];
         }
         workgroupBarrier();
     }
     if (li == 0u) {
         let g = w.x + nw.x * (w.y + nw.y * w.z);
         part[p.part_base + g] = sh[0];
-        num_part[g] = shn[0];
+        num_part[p.count_base + g] = shn[0];
     }
 }

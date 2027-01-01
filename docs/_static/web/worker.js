@@ -17,6 +17,7 @@ let wasm = null;
 let cancelRequested = false;
 let failed = false;
 const counts = {};
+const buffers = { sizes: new WeakMap(), live: 0, peak: 0 };
 
 const FAULTS = new Set(["panic", "alloc", "lost", "lostoom", "oom", "internal", "stall"]);
 const SPEC_LIMITS = {
@@ -110,6 +111,28 @@ function syntheticError(filter) {
   return null;
 }
 
+function trackBuffers() {
+  const createBuffer = GPUDevice.prototype.createBuffer;
+  GPUDevice.prototype.createBuffer = function (descriptor) {
+    const buffer = createBuffer.call(this, descriptor);
+    const bytes = Number(descriptor?.size) || 0;
+    buffers.sizes.set(buffer, bytes);
+    buffers.live += bytes;
+    buffers.peak = Math.max(buffers.peak, buffers.live);
+    return buffer;
+  };
+  const destroy = GPUBuffer.prototype.destroy;
+  GPUBuffer.prototype.destroy = function () {
+    buffers.live -= buffers.sizes.get(this) ?? 0;
+    buffers.sizes.delete(this);
+    return destroy.call(this);
+  };
+}
+
+function gpuBytes() {
+  return { live: buffers.live, peak: buffers.peak };
+}
+
 function tapGpu() {
   if (typeof GPU !== "undefined") {
     const requestAdapter = GPU.prototype.requestAdapter;
@@ -167,6 +190,7 @@ function tapGpu() {
       return device;
     };
   }
+  if (typeof GPUDevice !== "undefined" && typeof GPUBuffer !== "undefined") trackBuffers();
   if (typeof GPUDevice !== "undefined") {
     if (["oom", "lostoom", "internal"].includes(debug.fault)) {
       const pushErrorScope = GPUDevice.prototype.pushErrorScope;
@@ -238,6 +262,7 @@ function postFailure(err) {
     message: String(err?.message ?? err),
     stack: clip(err?.stack, 2000) || null,
     memory: memoryBytes(),
+    gpuBytes: gpuBytes(),
     failure: lastFailure(),
     diagnostics: diagnosticsOf(err),
   });
@@ -277,7 +302,7 @@ function onProgress(json) {
     if (debug.fault === "lost") fault.device?.destroy();
   }
   if (debug.fault === "stall" && fault.armed) return;
-  postMessage({ type: "progress", progress, memory: memoryBytes() });
+  postMessage({ type: "progress", progress, memory: memoryBytes(), gpuBytes: gpuBytes() });
 }
 
 self.onmessage = async ({ data }) => {
@@ -300,11 +325,15 @@ self.onmessage = async ({ data }) => {
     }
     return;
   }
-  if (data.type === "run") cancelRequested = false;
+  if (data.type === "run") {
+    cancelRequested = false;
+    buffers.peak = buffers.live;
+  }
   try {
     await boot();
     if (data.type === "info") {
-      postMessage({ type: "info", info: JSON.parse(await gpu_info()), memory: memoryBytes() });
+      const info = JSON.parse(await gpu_info());
+      postMessage({ type: "info", info, memory: memoryBytes(), gpuBytes: gpuBytes() });
     } else if (data.type === "run") {
       if (cancelRequested) throw cancelled();
       if (debug.fault === "panic" || debug.fault === "alloc") debug_fault(debug.fault, debug.at);
@@ -317,7 +346,7 @@ self.onmessage = async ({ data }) => {
       if (debug.fault === "stall" && fault.armed) return;
       const view = view_info();
       postMessage(
-        { type: "done", zip: zip.buffer, memory: memoryBytes(), view: view ? JSON.parse(view) : null },
+        { type: "done", zip: zip.buffer, memory: memoryBytes(), gpuBytes: gpuBytes(), view: view ? JSON.parse(view) : null },
         [zip.buffer],
       );
     }

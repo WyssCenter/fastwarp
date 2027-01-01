@@ -37,6 +37,10 @@ struct P {
     o1: vec4<f32>,
     o2: vec4<f32>,
     sp: vec4<f32>,
+    first_z: u32,
+    lead_z: u32,
+    count_base: u32,
+    pad3: u32,
 }
 
 const REL: f32 = 1e-6;
@@ -69,14 +73,15 @@ fn k_cc_value(
     @builtin(num_workgroups) nw: vec3<u32>,
 ) {
     var val = 0.0;
-    if (id.x < p.nx && id.y < p.ny && id.z < p.nz) {
-        let i = id.x + p.nx * (id.y + p.ny * id.z);
-        let cn = window_count(id.x, p.nx, p.radius) * window_count(id.y, p.ny, p.radius) * window_count(id.z, p.nz, p.radius);
-        let si = s_a[i];
-        let sj = s_b[i];
-        let sii = s_aa[i];
-        let sjj = s_bb[i];
-        let sij = s_ab[i];
+    let z = id.z + p.first_z;
+    if (id.x < p.nx && id.y < p.ny && z < p.nz) {
+        let s = id.x + p.nx * (id.y + p.ny * (id.z + p.lead_z));
+        let cn = window_count(id.x, p.nx, p.radius) * window_count(id.y, p.ny, p.radius) * window_count(z, p.nz, p.radius);
+        let si = s_a[s];
+        let sj = s_b[s];
+        let sii = s_aa[s];
+        let sjj = s_bb[s];
+        let sij = s_ab[s];
         let sff = sii - si * si / cn;
         let smm = sjj - sj * sj / cn;
         let sfm = sij - si * sj / cn;
@@ -89,9 +94,9 @@ fn k_cc_value(
     }
     sh[li] = val;
     workgroupBarrier();
-    for (var s = 128u; s > 0u; s = s >> 1u) {
-        if (li < s) {
-            sh[li] = sh[li] + sh[li + s];
+    for (var h = 128u; h > 0u; h = h >> 1u) {
+        if (li < h) {
+            sh[li] = sh[li] + sh[li + h];
         }
         workgroupBarrier();
     }

@@ -20,6 +20,9 @@
     </details>
   </div>
   <form id="fw-form">
+    <p id="fw-sample-row" class="fw-sample-line" hidden>Don't have any data?
+      <button type="button" id="fw-sample" class="fw-secondary">Load sample data</button>
+      <span id="fw-sample-state" hidden>Sample loaded</span></p>
     <fieldset class="fw-files-in">
       <label class="fw-pick" id="fw-pick-fixed">
         <span class="fw-pick-title">Fixed image</span>
@@ -42,9 +45,6 @@
         <span id="fw-moving-name" class="fw-name">No file chosen</span>
       </label>
     </fieldset>
-    <p id="fw-sample-row" class="fw-sample-line" hidden>Don't have any data?
-      <button type="button" id="fw-sample" class="fw-secondary">Load sample data</button>
-      <span id="fw-sample-state" hidden>Sample loaded</span></p>
     <div class="fw-run-row">
       <label class="fw-grid-label">Registration grid
         <select id="fw-grid">
@@ -171,8 +171,8 @@ GPUs. One image pair only: several channels, masks and other recipes need the
 - **GPU memory.** A browser does not tell a page how much GPU memory there is. The page checks
   the largest buffer of every stage against the browser's limits (`maxBufferSize` and
   `maxStorageBufferBindingSize`) before it starts and refuses a grid that cannot fit. The SyN stage
-  needs about 170 bytes of GPU memory per voxel of the registration grid: about 1.4 GiB for the
-  1 mm grid of the sample template (197 x 233 x 189 voxels) and about 190 MiB for the 2 mm grid.
+  needs about 100 bytes of GPU memory per voxel of the registration grid: about 0.8 GiB for the
+  1 mm grid of the sample template (197 x 233 x 189 voxels) and about 120 MiB for the 2 mm grid.
   When the GPU runs out of memory, the page says so: choose the 2 mm grid, which is preselected on
   phones and tablets. When the browser or the GPU driver resets the GPU without a sign that memory
   ran short, which happens now and then on some phones and computers, the page says that instead:
@@ -183,7 +183,7 @@ GPUs. One image pair only: several channels, masks and other recipes need the
   image and the zip file. WebAssembly in a browser can use at most 4 GiB, and its memory does not
   shrink during a visit of the page. A 1 mm registration of the sample used 435 MiB of WebAssembly
   memory while the GPU worked and 836 MiB in all, with the 210 MiB zip file; phones also share
-  their memory with the GPU, which needs about 1.4 GiB more for the 1 mm grid.
+  their memory with the GPU, which needs about 0.8 GiB more for the 1 mm grid.
 - **Speed.** Slower than natively: the optimisers wait for many small results from the GPU, and
   each takes longer to come back in a browser, and the CPU parts (reading, resampling, writing
   compressed files) run on one core. On one laptop GPU (Intel Arc 140V) Chrome registered the
@@ -216,7 +216,8 @@ architecture), the number of processor cores and the browser's memory class, the
 page without the site name, the GPU's name, the WebGPU limits and features the browser offers and
 those FastWarp asked for and got, the grid, the size and voxel spacing of both images, the time the
 report was made and the run started (to the minute, in UTC), how far the run got and when it
-reached each step, the memory of the WebAssembly module and of the page's JavaScript, and the
+reached each step, the memory of the WebAssembly module, of the page's JavaScript and of the GPU
+buffers FastWarp holds, and the
 error messages of the browser, the GPU and FastWarp. From FastWarp's engine it adds the limits of
 the GPU as the engine sees them, those it requested and those the device granted, the result of
 the GPU self-test, and for a failed run the step it reached, the planned GPU memory, the GPU memory

@@ -37,6 +37,10 @@ struct P {
     o1: vec4<f32>,
     o2: vec4<f32>,
     sp: vec4<f32>,
+    first_z: u32,
+    lead_z: u32,
+    count_base: u32,
+    pad3: u32,
 }
 
 const REL: f32 = 1e-6;
@@ -72,14 +76,16 @@ fn probe_gradient(c: vec3<f32>, o: vec3<f32>, spacing: f32) -> f32 {
 
 @compute @workgroup_size(8, 8, 4)
 fn k_cc_deriv(@builtin(global_invocation_id) id: vec3<u32>) {
-    if (id.x < p.nx && id.y < p.ny && id.z < p.nz) {
-        let i = id.x + p.nx * (id.y + p.ny * id.z);
-        let cn = window_count(id.x, p.nx, p.radius) * window_count(id.y, p.ny, p.radius) * window_count(id.z, p.nz, p.radius);
-        let si = s_a[i];
-        let sj = s_b[i];
-        let sii = s_aa[i];
-        let sjj = s_bb[i];
-        let sij = s_ab[i];
+    let z = id.z + p.first_z;
+    if (id.x < p.nx && id.y < p.ny && z < p.nz) {
+        let i = id.x + p.nx * (id.y + p.ny * z);
+        let s = id.x + p.nx * (id.y + p.ny * (id.z + p.lead_z));
+        let cn = window_count(id.x, p.nx, p.radius) * window_count(id.y, p.ny, p.radius) * window_count(z, p.nz, p.radius);
+        let si = s_a[s];
+        let sj = s_b[s];
+        let sii = s_aa[s];
+        let sjj = s_bb[s];
+        let sij = s_ab[s];
         let sff = sii - si * si / cn;
         let smm = sjj - sj * sj / cn;
         let sfm = sij - si * sj / cn;
@@ -93,7 +99,7 @@ fn k_cc_deriv(@builtin(global_invocation_id) id: vec3<u32>) {
                 mi = (src[i] - p.shift_m) - sj / cn;
             }
             let coeff = 2.0 * sfm / den * (fi - sfm / smm * mi);
-            let c = vec3<f32>(id);
+            let c = vec3<f32>(vec3<u32>(id.xy, z));
             let g = vec3<f32>(
                 probe_gradient(c, p.o0.xyz, p.sp.x),
                 probe_gradient(c, p.o1.xyz, p.sp.y),

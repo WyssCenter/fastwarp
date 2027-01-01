@@ -224,6 +224,9 @@ function gpuClean(r) {
   ];
 }
 
+const GPU_BYTES_BESIDE_POOL = 24 * 2 ** 20;
+const GPU_BYTES_AFTER_RUN = 4 * 2 ** 20;
+
 const CASES = [
   {
     name: "start",
@@ -244,6 +247,11 @@ const CASES = [
       [r.files?.length === 6 && r.zip_bytes > 0, "the zip holds the six output files"],
       [probe === "[]", `a finished run leaves no run record and no unfinished-run note (got ${probe})`],
       [JSON.stringify(r.registration_grid) === "[99,117,95]", `the registration grid is 99x117x95 (got ${JSON.stringify(r.registration_grid)})`],
+      [
+        r.gpu_live_peak_bytes > 0 && r.gpu_live_peak_bytes <= r.peak_gpu_bytes + GPU_BYTES_BESIDE_POOL,
+        `the browser holds no more GPU memory than the engine counts (got ${r.gpu_live_peak_bytes} live, ${r.peak_gpu_bytes} counted)`,
+      ],
+      [r.gpu_live_bytes <= GPU_BYTES_AFTER_RUN, `a finished run leaves no large GPU buffer (got ${r.gpu_live_bytes} bytes)`],
       [Array.isArray(r.affine_parameters) && r.affine_parameters.every(Number.isFinite), "the affine parameters are finite"],
       ...gpuClean(r),
     ],

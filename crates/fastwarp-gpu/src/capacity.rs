@@ -11,35 +11,39 @@
 use crate::caps::GpuCaps;
 use crate::device::GpuContext;
 use crate::pool::RETAIN_FLOOR_BYTES;
+use crate::wgpu_backend::CC_SLAB_SLICES;
 
 static FALLBACK_BUDGET_NOTE: std::sync::Once = std::sync::Once::new();
 
 /// The largest single storage binding of the split layout is the three-plane displacement field,
-/// `n · 3 · 4` bytes (`wgpu_backend.rs`, `field_buffer`). WP8 split the five-plane CC buffer into
-/// five `n · 4` bindings, so the field is now the largest.
+/// `n · 3 · 4` bytes (`wgpu_backend.rs`, `field_buffer`). The planes of the CC are
+/// separate bindings of one slab each, so the field is the largest.
 const LARGEST_BINDING_BYTES_PER_VOXEL: u64 = 3 * 4;
-/// Peak device allocation per voxel of the finest level's grid, two channels: the buffer pool's
-/// high-water mark of a two-level `run_syn` on a 128^3 grid measured 180.2 B/voxel (the pool keeps
-/// each size class at its own peak: about nine fields at `n * 12` and eighteen images at `n * 4`),
-/// rounded up. It includes the full-resolution smoothed images of a finest level that is not
-/// shrunk (`tests/syn_parity.rs`, `the_capacity_plan_bounds_the_pool_peak_of_a_two_level_run`);
-/// the idle buffers of coarser levels and of the device self-test are planned separately.
-const LEVEL_BYTES_PER_VOXEL_TWO_CHANNELS: u64 = 188;
-/// What each channel after the first adds (two smoothed and two warped images, with the derivative
-/// fields accumulated one channel at a time); one channel measured 165.7 B/voxel.
-const LEVEL_BYTES_PER_VOXEL_PER_CHANNEL: u64 = 20;
+/// Device allocation per voxel of the finest level's grid, one channel, without the window-sum
+/// planes of the CC metric ([`cc_plane_bytes`]): the pool keeps each size class at its own peak,
+/// which is six displacement fields at `n * 12` and four images at `n * 4`, 88 B/voxel, rounded up
+/// for the reduction partials. It includes the full-resolution smoothed images of a finest level
+/// that is not shrunk; the idle buffers of coarser levels and of the device self-test are planned
+/// separately (`tests/syn_parity.rs`,
+/// `the_capacity_plan_bounds_the_pool_peak_of_a_two_level_run`).
+const LEVEL_BYTES_PER_VOXEL: u64 = 90;
+/// What the second channel adds: the two fields that accumulate the derivatives of the channels,
+/// two smoothed and two warped images.
+const SECOND_CHANNEL_BYTES_PER_VOXEL: u64 = 40;
+/// What each channel after the second adds: two smoothed and two warped images.
+const FURTHER_CHANNEL_BYTES_PER_VOXEL: u64 = 16;
+/// Planes `n * 4` of a slab that the CC metric holds without and with masks (`wgpu_backend.rs`,
+/// `cc_plane_buffers`).
+const CC_PLANES: u64 = 6;
+const CC_PLANES_MASKED: u64 = 7;
 /// Each channel keeps one smoothed moving image on the moving image's own grid for the whole
 /// level (`syn.rs`, `syn_fields`); the per-voxel figures above count it on the fixed grid.
 const MOVING_IMAGE_BYTES_PER_VOXEL: u64 = 4;
-/// What masks add per voxel of a level (`syn.rs`, `StageMasks::validity`, and
-/// `wgpu_backend.rs`, `cc_evaluate_masked`): the image of valid voxels and the sixth window
-/// plane with its sum (12 B/voxel), and the per-workgroup counts of valid voxels, rounded up.
-/// Both masks on a 96^3 run added 21.5 B/voxel to the pool peak, the two masks' own 8 B/voxel
-/// included, so 13.5 B/voxel for the level itself; the 0.5 B/voxel above this constant is
-/// covered by the slack of the per-level figures (188 against 180.2 measured for two channels,
-/// 168 against 165.7 for one), which the plan adds for every kept level
+/// What masks add per voxel of a level (`syn.rs`, `StageMasks::validity`): the image of valid
+/// voxels (4 B/voxel) and the per-workgroup counts of valid voxels, rounded up. The extra
+/// window-sum plane is part of [`cc_plane_bytes`]
 /// (`tests/syn_parity.rs`, `the_capacity_plan_bounds_the_pool_peak_of_a_masked_run`).
-const MASK_BYTES_PER_VOXEL: u64 = 13;
+const MASK_BYTES_PER_VOXEL: u64 = 5;
 /// A mask stays on its own grid for the whole stage, one `f32` per voxel.
 const MASK_IMAGE_BYTES_PER_VOXEL: u64 = 4;
 /// What masks add per voxel of a level when the stage has a Mattes MI channel: the fixed and the
@@ -54,8 +58,10 @@ const MATTES_MASK_BYTES_PER_VOXEL: u64 = 8;
 /// field lies on the grid of the last level; counting it on the fixed grid over-counts when the
 /// stages end at a shrink factor above 1.
 const PRIOR_FIELD_BYTES_PER_VOXEL: u64 = 12;
-/// The share of the per-voxel figures held by the nine displacement fields of a level.
-const LEVEL_FIELD_BYTES_PER_VOXEL: u64 = 9 * 12;
+/// The share of the per-voxel figures held by the displacement fields of a level: six, and two
+/// more with several channels.
+const LEVEL_FIELD_BYTES_PER_VOXEL: u64 = 6 * 12;
+const SECOND_CHANNEL_FIELD_BYTES_PER_VOXEL: u64 = 2 * 12;
 const SYN_WORKGROUP: [u64; 3] = [8, 8, 4];
 /// Voxels per workgroup of the dense Mattes histogram on small grids, and the most workgroups it
 /// uses on large ones (`wgpu_backend/mi/dense.rs`).
@@ -468,6 +474,19 @@ fn voxel_count(dims: [usize; 3]) -> u64 {
         .fold(1u64, |acc, d| acc.saturating_mul(*d as u64))
 }
 
+/// Bytes of one window-sum plane of the CC metric, which covers at most [`CC_SLAB_SLICES`] slices
+/// of the grid, and the number of planes.
+fn cc_planes(dims: [usize; 3], masked: bool) -> (u64, u64) {
+    let slab = [dims[0], dims[1], dims[2].min(CC_SLAB_SLICES as usize)];
+    let planes = if masked { CC_PLANES_MASKED } else { CC_PLANES };
+    (voxel_count(slab).saturating_mul(4), planes)
+}
+
+fn cc_plane_bytes(dims: [usize; 3], masked: bool) -> u64 {
+    let (plane, planes) = cc_planes(dims, masked);
+    plane.saturating_mul(planes)
+}
+
 fn syn_partial_bytes(dims: [usize; 3], voxels: u64, masked: bool) -> u64 {
     let groups = dims.iter().zip(SYN_WORKGROUP).fold(1u64, |acc, (d, w)| {
         acc.saturating_mul((*d as u64).div_ceil(w))
@@ -530,8 +549,17 @@ pub fn plan_capacity_syn_masked(
         .max(moving_voxels.saturating_mul(MOVING_IMAGE_BYTES_PER_VOXEL))
         .max(mask_bytes.iter().copied().max().unwrap_or(0))
         .max(mattes_partials_bytes(voxels));
-    let per_voxel = LEVEL_BYTES_PER_VOXEL_TWO_CHANNELS - LEVEL_BYTES_PER_VOXEL_PER_CHANNEL
-        + LEVEL_BYTES_PER_VOXEL_PER_CHANNEL.saturating_mul(channels - 1)
+    let (second, fields_per_voxel) = if channels > 1 {
+        (
+            SECOND_CHANNEL_BYTES_PER_VOXEL,
+            LEVEL_FIELD_BYTES_PER_VOXEL + SECOND_CHANNEL_FIELD_BYTES_PER_VOXEL,
+        )
+    } else {
+        (0, LEVEL_FIELD_BYTES_PER_VOXEL)
+    };
+    let per_voxel = LEVEL_BYTES_PER_VOXEL
+        + second
+        + FURTHER_CHANNEL_BYTES_PER_VOXEL.saturating_mul(channels.saturating_sub(2))
         + if masked { MASK_BYTES_PER_VOXEL } else { 0 }
         + if masked && mattes {
             MATTES_MASK_BYTES_PER_VOXEL
@@ -564,12 +592,19 @@ pub fn plan_capacity_syn_masked(
             let kept_per_voxel = if whole || level.saturating_mul(12) < RETAIN_FLOOR_BYTES {
                 per_voxel
             } else if level.saturating_mul(4) < RETAIN_FLOOR_BYTES {
-                per_voxel - LEVEL_FIELD_BYTES_PER_VOXEL
+                per_voxel - fields_per_voxel
+            } else {
+                0
+            };
+            let (plane, planes) = cc_planes(dims, masked);
+            let kept_planes = if whole || plane < RETAIN_FLOOR_BYTES {
+                plane.saturating_mul(planes)
             } else {
                 0
             };
             level
                 .saturating_mul(kept_per_voxel)
+                .saturating_add(kept_planes)
                 .saturating_add(syn_partial_bytes(dims, level, masked))
         })
         .fold(0u64, u64::saturating_add);
@@ -581,6 +616,7 @@ pub fn plan_capacity_syn_masked(
         .unwrap_or(0);
     let level_total_bytes = voxels
         .saturating_mul(per_voxel)
+        .saturating_add(cc_plane_bytes(grid_dims, masked))
         .saturating_add(moving_excess)
         .saturating_add(coarser_bytes)
         .saturating_add(stale_field_bytes)
@@ -1157,18 +1193,22 @@ mod tests {
         assert!(plan.largest_binding_bytes < GIB, "{plan:?}");
         assert_eq!(
             plan.level_total_bytes,
-            197 * 233 * 189 * 188 + mattes_histogram_bytes(197 * 233 * 189) + SELFTEST_POOL_BYTES
+            197 * 233 * (189 * 130 + 64 * 24)
+                + mattes_histogram_bytes(197 * 233 * 189)
+                + SELFTEST_POOL_BYTES
         );
         assert!(plan.level_total_bytes < 17 * GIB, "{plan:?}");
         let one = plan_capacity([197, 233, 189], 1, &arc()).expect("one channel must fit");
         assert_eq!(
             one.level_total_bytes,
-            197 * 233 * 189 * 168 + mattes_histogram_bytes(197 * 233 * 189) + SELFTEST_POOL_BYTES
+            197 * 233 * (189 * 90 + 64 * 24)
+                + mattes_histogram_bytes(197 * 233 * 189)
+                + SELFTEST_POOL_BYTES
         );
     }
 
     #[test]
-    fn every_channel_past_the_first_adds_the_same_bytes() {
+    fn every_channel_past_the_second_adds_the_same_bytes() {
         let caps = CapacityCaps {
             max_storage_buffer_binding_size: u64::MAX,
             memory_budget: u64::MAX,
@@ -1181,11 +1221,11 @@ mod tests {
                 - SELFTEST_POOL_BYTES)
                 / 1000
         };
-        assert_eq!(per_voxel(1), 168);
-        assert_eq!(per_voxel(2), 188);
-        assert_eq!(per_voxel(3), 208);
-        assert_eq!(per_voxel(4), 228);
-        assert_eq!(per_voxel(0), 168);
+        assert_eq!(per_voxel(1), 114);
+        assert_eq!(per_voxel(2), 154);
+        assert_eq!(per_voxel(3), 170);
+        assert_eq!(per_voxel(4), 186);
+        assert_eq!(per_voxel(0), 114);
     }
 
     #[test]
@@ -1195,7 +1235,9 @@ mod tests {
         assert!(plan.largest_binding_bytes < GIB, "{plan:?}");
         assert_eq!(
             plan.level_total_bytes,
-            394 * 466 * 378 * 188 + mattes_histogram_bytes(394 * 466 * 378) + SELFTEST_POOL_BYTES
+            394 * 466 * (378 * 130 + 64 * 24)
+                + mattes_histogram_bytes(394 * 466 * 378)
+                + SELFTEST_POOL_BYTES
         );
         assert!(plan.level_total_bytes < 17 * GIB, "{plan:?}");
     }
@@ -1419,14 +1461,14 @@ mod tests {
         assert_eq!(partials, 3 * 3 * 6 * 20 + 54 * 4);
         assert_eq!(
             syn_total([48; 3], 1, &[2, 1]),
-            (48u64.pow(3) + 24u64.pow(3)) * 168
+            (48u64.pow(3) + 24u64.pow(3)) * 114
                 + partials
                 + mattes_histogram_bytes(48u64.pow(3))
                 + SELFTEST_POOL_BYTES
         );
         assert_eq!(
             syn_total([48; 3], 2, &[2, 1]) - syn_total([48; 3], 2, &[1]),
-            24u64.pow(3) * 188 + partials
+            24u64.pow(3) * 154 + partials
         );
         assert_eq!(
             syn_total([48; 3], 1, &[2, 2, 1]),
@@ -1440,7 +1482,9 @@ mod tests {
         assert!(images_only * 4 < RETAIN_FLOOR_BYTES && images_only * 12 >= RETAIN_FLOOR_BYTES);
         assert_eq!(
             syn_total([100; 3], 1, &[2, 1]) - syn_total([100; 3], 1, &[1]),
-            images_only * 60 + syn_partial_bytes([50; 3], images_only, false) + images_only * 12
+            images_only * (18 + 24)
+                + syn_partial_bytes([50; 3], images_only, false)
+                + images_only * 12
         );
         let above = 128u64.pow(3);
         assert_eq!(
@@ -1450,7 +1494,7 @@ mod tests {
         let small = 24u64.pow(3);
         assert_eq!(
             syn_total([48; 3], 1, &[2, 1]) - syn_total([48; 3], 1, &[1]),
-            small * 168 + syn_partial_bytes([24; 3], small, false)
+            small * 114 + syn_partial_bytes([24; 3], small, false)
         );
     }
 
@@ -1465,7 +1509,7 @@ mod tests {
             .to_string();
         assert_eq!(
             text,
-            "the SyN stage on the registration grid [197, 233, 189] needs 1677001964 bytes of device \
+            "the SyN stage on the registration grid [197, 233, 189] needs 1240856238 bytes of device \
              memory, but the budget is 1073741824 bytes"
         );
     }
@@ -1484,11 +1528,11 @@ mod tests {
         let level = 128u64.pow(3);
         assert_eq!(
             syn_total([256; 3], 1, &[1, 2]) - syn_total([256; 3], 1, &[1]),
-            level * 168 + syn_partial_bytes([128; 3], level, false)
+            level * 90 + 128 * 128 * 64 * 24 + syn_partial_bytes([128; 3], level, false)
         );
         assert_eq!(
             syn_total([256; 3], 1, &[4, 2, 4, 1]) - syn_total([256; 3], 1, &[4, 2, 1]),
-            64u64.pow(3) * 168
+            64u64.pow(3) * 114
         );
     }
 
@@ -1498,7 +1542,7 @@ mod tests {
             let single = syn_total([197, 233, 189], channels, &[1]);
             let cohort = syn_total([197, 233, 189], channels, &[8, 4, 2, 1]);
             assert!(cohort > single);
-            assert!(cohort - single < single / 50, "{cohort} vs {single}");
+            assert!(cohort - single < single / 40, "{cohort} vs {single}");
         }
     }
 

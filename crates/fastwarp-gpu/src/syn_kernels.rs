@@ -34,6 +34,7 @@ const SAMPLE: &str = include_str!("shaders/syn_sample.wgsl");
 const WARP: &str = include_str!("shaders/syn_warp.wgsl");
 const WARP_PRE: &str = include_str!("shaders/syn_warp_pre.wgsl");
 const COMPOSE: &str = include_str!("shaders/syn_compose.wgsl");
+const COMPOSE_INTO: &str = include_str!("shaders/syn_compose_into.wgsl");
 const INV_RESIDUAL: &str = include_str!("shaders/syn_inv_residual.wgsl");
 const INV_BEGIN: &str = include_str!("shaders/syn_inv_begin.wgsl");
 const INV_REDUCE: &str = include_str!("shaders/syn_inv_reduce.wgsl");
@@ -89,7 +90,7 @@ pub struct WarpPreU {
     pub ls: [[f32; 4]; 3],
 }
 
-/// Uniform of `k_compose`.
+/// Uniform of `k_compose` and `k_compose_into`.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct ComposeU {
@@ -137,17 +138,19 @@ pub struct InvUpdateU {
     pub pad: [u32; 2],
 }
 
-/// Uniform of `k_cc_planes`, `k_cc_planes_masked` and `k_cc_stats_masked`.
+/// Uniform of `k_cc_planes`, `k_cc_planes_masked` and `k_cc_stats_masked`: `n` voxels of a slab
+/// that starts at voxel `first` of the images.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct CcPlanesU {
     pub n: u32,
     pub shift: [f32; 2],
-    pub pad: u32,
+    pub first: u32,
 }
 
 /// Uniform of the CC derivative and value kernels (`k_cc_deriv`, `k_cc_value` and their masked
-/// forms).
+/// forms). The dispatch covers the slices from `first_z` on; `lead_z` slices of the window sums
+/// come before it.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct CcFinalU {
@@ -157,9 +160,14 @@ pub struct CcFinalU {
     pub shift: [f32; 2],
     pub o: [[f32; 4]; 3],
     pub sp: [f32; 4],
+    pub first_z: u32,
+    pub lead_z: u32,
+    pub count_base: u32,
+    pub pad: u32,
 }
 
-/// Uniform of `k_gauss_axis`.
+/// Uniform of `k_gauss_axis`, `k_gauss_x` and `k_gauss_yz`, which smooth one component of a field
+/// along one axis.
 #[repr(C)]
 #[derive(Clone, Copy, Pod, Zeroable)]
 pub struct GaussU {
@@ -171,10 +179,11 @@ pub struct GaussU {
     pub tap_off: u32,
     pub fin: u32,
     pub other_stride: u32,
-    pub pad: u32,
+    pub src_base: u32,
     pub w1: f32,
     pub w2: f32,
-    pub pad_f: [f32; 2],
+    pub orig_base: u32,
+    pub pad: u32,
 }
 
 /// Uniform of `k_norm_partial`.
@@ -211,6 +220,7 @@ pub struct SynKernels {
     pub warp: wgpu::ComputePipeline,
     pub warp_pre: wgpu::ComputePipeline,
     pub compose: wgpu::ComputePipeline,
+    pub compose_into: wgpu::ComputePipeline,
     pub inv_residual: wgpu::ComputePipeline,
     pub inv_begin: wgpu::ComputePipeline,
     pub inv_reduce: wgpu::ComputePipeline,
@@ -251,6 +261,13 @@ impl SynKernels {
                 .await?,
             compose: ctx
                 .compile_async("k_compose", &with_sample(COMPOSE), "k_compose")
+                .await?,
+            compose_into: ctx
+                .compile_async(
+                    "k_compose_into",
+                    &with_sample(COMPOSE_INTO),
+                    "k_compose_into",
+                )
                 .await?,
             inv_residual: ctx
                 .compile_async(
