@@ -63,7 +63,8 @@ pub struct BoxParams {
     pub other_stride: u32,
     pub radius: u32,
     pub planes: u32,
-    pub pad: [u32; 3],
+    pub src_base: u32,
+    pub pad: [u32; 2],
 }
 
 /// Uniform of `k_reduce_final`.

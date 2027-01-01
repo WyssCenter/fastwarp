@@ -97,6 +97,7 @@ const diag = {
   console: [],
   run: null,
   memory: null,
+  gpuBytes: null,
   error: null,
   previous: null,
   report: null,
@@ -254,6 +255,8 @@ function makeReport(kind, text) {
       : null,
     memory: {
       wasm_bytes: diag.memory,
+      gpu_live_bytes: diag.gpuBytes?.live ?? null,
+      gpu_peak_bytes: diag.gpuBytes?.peak ?? null,
       js_heap_bytes: performance.memory?.usedJSHeapSize ?? null,
     },
     errors: {
@@ -504,6 +507,8 @@ function crumb(begin = false) {
     stage: run.stage,
     elapsed_s: seconds(performance.now() - run.started),
     wasm_bytes: diag.memory,
+    gpu_live_bytes: diag.gpuBytes?.live ?? null,
+    gpu_peak_bytes: diag.gpuBytes?.peak ?? null,
     adapter: state.adapterLabel,
   });
 }
@@ -639,6 +644,8 @@ function onDone(zip, memory, view) {
     registration_grid: run?.registration_grid?.size ?? null,
     peak_gpu_bytes: run?.peak_gpu_bytes ?? null,
     wasm_memory_bytes: memory ?? null,
+    gpu_live_bytes: diag.gpuBytes?.live ?? null,
+    gpu_live_peak_bytes: diag.gpuBytes?.peak ?? null,
     adapter: state.adapterLabel ?? null,
     affine_parameters: run?.results?.affine_parameters ?? null,
     viewer: view ? { dims: view.dims, spacing: view.spacing, before: view.before } : null,
@@ -730,6 +737,7 @@ function startWorker(requestInfo = true) {
   const worker = new Worker(url, { type: "module" });
   worker.onmessage = ({ data }) => {
     if (worker !== state.worker) return;
+    if (data.gpuBytes) diag.gpuBytes = data.gpuBytes;
     if (data.type === "info") {
       state.ready = true;
       diag.version = data.info.fastwarp_version ?? diag.version;

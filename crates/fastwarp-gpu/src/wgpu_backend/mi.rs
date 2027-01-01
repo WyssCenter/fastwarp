@@ -60,6 +60,7 @@ use fastwarp_reg::Backend;
 use super::{bad, block_reg, gerr, index_from_offset, GpuImage, PoolBuf, WgpuBackend};
 use crate::device::GpuContext;
 use crate::error::GpuResult;
+use crate::pool::OwnedBuffer;
 
 const BSPLINE: &str = include_str!("../shaders/mi_bspline.wgsl");
 const COMMON: &str = include_str!("../shaders/mi_common.wgsl");
@@ -161,11 +162,11 @@ pub struct GpuMiLevel<'a> {
     partials: PoolBuf,
     stripe_sums: PoolBuf,
     merged: PoolBuf,
-    staging: Mutex<Option<wgpu::Buffer>>,
+    staging: Mutex<Option<OwnedBuffer>>,
     ratio: PoolBuf,
     gk: PoolBuf,
     dpart: PoolBuf,
-    deriv_staging: Mutex<Option<wgpu::Buffer>>,
+    deriv_staging: Mutex<Option<OwnedBuffer>>,
     count: usize,
     groups: u32,
     per_stripe: u32,
@@ -180,7 +181,7 @@ fn sub(a: Vec3, b: Vec3) -> Vec3 {
     [a[0] - b[0], a[1] - b[1], a[2] - b[2]]
 }
 
-fn put_staging(slot: &Mutex<Option<wgpu::Buffer>>, buffer: wgpu::Buffer) {
+fn put_staging(slot: &Mutex<Option<OwnedBuffer>>, buffer: OwnedBuffer) {
     *slot.lock().unwrap_or_else(|p| p.into_inner()) = Some(buffer);
 }
 
@@ -282,6 +283,7 @@ impl<'a> GpuMiLevel<'a> {
                     .ctx
                     .staging_buffer_async((STRIDE * 8) as u64)
                     .await
+                    .map(OwnedBuffer)
                     .map_err(gerr)?,
             )),
             ratio: backend
@@ -298,6 +300,7 @@ impl<'a> GpuMiLevel<'a> {
                     .ctx
                     .staging_buffer_async(deriv_bytes(groups))
                     .await
+                    .map(OwnedBuffer)
                     .map_err(gerr)?,
             )),
             count,
@@ -436,9 +439,9 @@ impl<'a> GpuMiLevel<'a> {
 
     async fn take_staging(
         &self,
-        slot: &Mutex<Option<wgpu::Buffer>>,
+        slot: &Mutex<Option<OwnedBuffer>>,
         len: u64,
-    ) -> RegResult<wgpu::Buffer> {
+    ) -> RegResult<OwnedBuffer> {
         let taken = slot.lock().unwrap_or_else(|p| p.into_inner()).take();
         match taken {
             Some(buffer) => Ok(buffer),
@@ -447,6 +450,7 @@ impl<'a> GpuMiLevel<'a> {
                 .ctx
                 .staging_buffer_async(len)
                 .await
+                .map(OwnedBuffer)
                 .map_err(gerr),
         }
     }

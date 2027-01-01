@@ -15,8 +15,27 @@ pub const STORAGE_USAGE: wgpu::BufferUsages = wgpu::BufferUsages::STORAGE
 /// reduction partials and scalars, reused at every level.
 pub const RETAIN_FLOOR_BYTES: u64 = 1 << 20;
 
+/// A buffer outside the pool that is destroyed when dropped. Dropping a `wgpu::Buffer` alone does
+/// not free its memory in a browser: the WebGPU backend of wgpu leaves it to the garbage collector.
+pub(crate) struct OwnedBuffer(pub(crate) wgpu::Buffer);
+
+impl std::ops::Deref for OwnedBuffer {
+    type Target = wgpu::Buffer;
+
+    fn deref(&self) -> &wgpu::Buffer {
+        &self.0
+    }
+}
+
+impl Drop for OwnedBuffer {
+    fn drop(&mut self) {
+        self.0.destroy();
+    }
+}
+
 /// Exact-size buffer pool. Buffers are allocated once, returned with [`BufferPool::release`] and
-/// handed out again for the same size, so a stage allocates its arena up front and reuses it.
+/// handed out again for the same size, so a stage allocates its arena up front and reuses it. The
+/// pool destroys the idle buffers it drops, so no clone of a released buffer may be used.
 #[derive(Default)]
 pub struct BufferPool {
     free: Vec<wgpu::Buffer>,
@@ -84,20 +103,22 @@ impl BufferPool {
         self.allocations += 1;
     }
 
-    /// Returns `buffer` to the pool.
+    /// Returns `buffer`, which the pool handed out, to the pool.
     pub fn release(&mut self, buffer: wgpu::Buffer) {
         self.free.push(buffer);
     }
 
-    /// Drops every idle buffer, returning the bytes freed.
+    /// Destroys every idle buffer, returning the bytes freed.
     pub fn release_idle(&mut self) -> u64 {
         let freed = self.idle_bytes();
-        self.free.clear();
+        for buffer in self.free.drain(..) {
+            buffer.destroy();
+        }
         self.allocated_bytes -= freed;
         freed
     }
 
-    /// Drops every idle buffer of [`RETAIN_FLOOR_BYTES`] or more whose size is not in `keep`,
+    /// Destroys every idle buffer of [`RETAIN_FLOOR_BYTES`] or more whose size is not in `keep`,
     /// returning the bytes freed. Called at a level transition so the buffers of a coarser grid
     /// do not stay allocated next to the finer one's working set.
     pub fn retain_sizes(&mut self, keep: &[u64]) -> u64 {
@@ -107,11 +128,18 @@ impl BufferPool {
             let keep_it = size < RETAIN_FLOOR_BYTES || keep.contains(&size);
             if !keep_it {
                 freed += size;
+                b.destroy();
             }
             keep_it
         });
         self.allocated_bytes -= freed;
         freed
+    }
+}
+
+impl Drop for BufferPool {
+    fn drop(&mut self) {
+        self.release_idle();
     }
 }
 
@@ -131,6 +159,33 @@ impl PoolAccess for &Mutex<BufferPool> {
     }
 }
 
+/// Creates a buffer inside the error scopes of the device. A buffer whose creation failed is
+/// destroyed.
+pub(crate) async fn create_buffer(
+    ctx: &GpuContext,
+    label: &str,
+    size: u64,
+    usage: wgpu::BufferUsages,
+) -> GpuResult<wgpu::Buffer> {
+    let mut made = None;
+    let result = ctx
+        .scoped_async(label, size, || {
+            let buffer = ctx.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some(label),
+                size,
+                usage,
+                mapped_at_creation: false,
+            });
+            made = Some(buffer.clone());
+            buffer
+        })
+        .await;
+    if let (Err(_), Some(buffer)) = (&result, made) {
+        buffer.destroy();
+    }
+    result
+}
+
 pub(crate) async fn acquire_from(
     mut pool: impl PoolAccess,
     ctx: &GpuContext,
@@ -141,19 +196,12 @@ pub(crate) async fn acquire_from(
     if let Some(buffer) = pool.with(|p| p.take_free(size)) {
         return Ok(buffer);
     }
-    let create = || {
-        ctx.device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some(label),
-            size,
-            usage: STORAGE_USAGE,
-            mapped_at_creation: false,
-        })
-    };
-    let buffer = match ctx.scoped_async(label, size, create).await {
+    let create = || create_buffer(ctx, label, size, STORAGE_USAGE);
+    let buffer = match create().await {
         Err(GpuError::OutOfMemory { .. }) if pool.with(|p| !p.free.is_empty()) => {
             pool.with(BufferPool::release_idle);
             ctx.sync_async().await?;
-            ctx.scoped_async(label, size, create).await?
+            create().await?
         }
         other => other?,
     };

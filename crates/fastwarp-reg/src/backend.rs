@@ -283,6 +283,16 @@ pub trait Backend: Sync {
         warping: &Self::Field,
     ) -> Result<Self::Field>;
 
+    /// [`Backend::compose`] for a `warping` field that is not needed afterwards: a backend may
+    /// write the result into its buffer instead of allocating another field.
+    async fn compose_into(
+        &self,
+        displacement: &Self::Field,
+        warping: Self::Field,
+    ) -> Result<Self::Field> {
+        self.compose(displacement, &warping).await
+    }
+
     /// ITK's fixed-point inverse of `field` starting from `initial`; `initial`'s buffer is
     /// updated in place and returned as the inverse.
     async fn invert(

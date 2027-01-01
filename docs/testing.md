@@ -141,7 +141,9 @@ packages to install; Node.js 20 or later and Chrome). It has two suites:
   the naga compiler of the native tests) and runs the self-test, then registers the sample on the
   2 mm grid with a short recipe (`?plan=short`: two levels and a few iterations per stage, so that
   every stage and kernel runs in a short time). Any WebGPU error, internal error or a failed run
-  fails the suite.
+  fails the suite. So does GPU memory that the browser still holds although the engine has freed it:
+  the page adds up the buffers it created and has not destroyed, and the suite compares their peak
+  with the peak the engine counts.
 - `faults`: runs the demo once per fault of its test parameters and checks the error panel and the
   diagnostic report: `?fault=panic` and `?fault=alloc` (a panic or a failed allocation in the
   engine), `?fault=lost` (the GPU device is destroyed), `?fault=lostoom` (an out-of-memory error,

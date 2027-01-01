@@ -313,6 +313,10 @@ fn the_cc_pair_matches_the_cpu_in_both_directions_and_two_gpu_calls_bit_for_bit(
     for (dims, spacing, radius) in [
         ([29, 23, 19], [1.2, 1.6, 2.0], 3usize),
         ([13, 11, 9], [1.0, 1.0, 1.0], 2usize),
+        ([12, 11, 64], [1.0, 1.0, 1.0], 2usize),
+        ([12, 11, 65], [1.0, 1.0, 1.0], 1usize),
+        ([14, 13, 131], [1.1, 1.0, 0.9], 3usize),
+        ([18, 17, 150], [1.0, 1.0, 1.0], 8usize),
     ] {
         let grid = Case::awkward(dims, spacing, true, 3).grid().unwrap();
         let (fa, fb) = (image(&grid, 3, 0.2), image(&grid, 4, 0.2));
@@ -326,8 +330,15 @@ fn the_cc_pair_matches_the_cpu_in_both_directions_and_two_gpu_calls_bit_for_bit(
         assert_eq!(v1.to_bits(), s1.to_bits());
         assert_eq!(v2.to_bits(), s2.to_bits());
         let down = |f| block_on(b.download_field(&f)).unwrap();
-        assert_eq!(down(d1).data(), down(e1).data());
+        b.set_cc_slab_slices(u32::MAX);
+        let ((w1, h1), (w2, h2)) = block_on(b.cc_value_derivative_pair(&ga, &gb, radius)).unwrap();
+        b.set_cc_slab_slices(0);
+        assert_eq!(bits(&[w1, w2]), bits(&[v1, v2]));
+        let first = down(d1);
+        assert_eq!(first.data(), down(h1).data());
+        assert_eq!(first.data(), down(e1).data());
         let swapped = down(d2);
+        assert_eq!(swapped.data(), down(h2).data());
         assert_eq!(swapped.data(), down(e2).data());
         let ((cv1, _), (cv2, cd2)) = cpu.cc_value_derivative_pair(&fa, &fb, radius).unwrap();
         assert!((v1 - cv1).abs() < 1e-4 * cv1.abs().max(1e-6), "{v1} {cv1}");
@@ -588,6 +599,10 @@ fn the_masked_cc_pair_matches_the_cpu_and_an_all_ones_mask_is_the_unmasked_pair(
     for (dims, spacing, radius) in [
         ([29, 23, 19], [1.2, 1.6, 2.0], 3usize),
         ([13, 11, 9], [1.0, 1.0, 1.0], 2usize),
+        ([12, 11, 64], [1.0, 1.0, 1.0], 2usize),
+        ([12, 11, 65], [1.0, 1.0, 1.0], 1usize),
+        ([14, 13, 131], [1.1, 1.0, 0.9], 3usize),
+        ([18, 17, 150], [1.0, 1.0, 1.0], 8usize),
     ] {
         let grid = Case::awkward(dims, spacing, true, 3).grid().unwrap();
         let n = grid.num_voxels();
@@ -629,6 +644,13 @@ fn the_masked_cc_pair_matches_the_cpu_and_an_all_ones_mask_is_the_unmasked_pair(
         assert_eq!(b.stats().scalar_readbacks - before, 1);
         let ((s1, e1), (s2, e2)) =
             block_on(b.cc_value_derivative_pair_masked(&ga, &gb, &gv, radius)).unwrap();
+        b.set_cc_slab_slices(u32::MAX);
+        let ((w1, h1), (w2, h2)) =
+            block_on(b.cc_value_derivative_pair_masked(&ga, &gb, &gv, radius)).unwrap();
+        b.set_cc_slab_slices(0);
+        assert_eq!(bits(&[w1, w2]), bits(&[v1, v2]));
+        assert_eq!(bits(&field_values(&h1)), bits(&field_values(&d1)));
+        assert_eq!(bits(&field_values(&h2)), bits(&field_values(&d2)));
         let (m1, m2) = (
             block_on(b.l2_norm(&e1)).unwrap(),
             block_on(b.l2_norm(&e2)).unwrap(),

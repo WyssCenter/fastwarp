@@ -53,7 +53,7 @@ use crate::device::{block_gpu, blocking_unavailable, BackendSelect, GpuContext, 
 use crate::error::{GpuError, GpuResult};
 use crate::kernels::{BoxParams, BOX_RADIUS_MAX};
 use crate::parity;
-use crate::pool::{acquire_from, BufferPool, STORAGE_USAGE};
+use crate::pool::{acquire_from, create_buffer, BufferPool, OwnedBuffer, STORAGE_USAGE};
 mod mi;
 
 pub use mi::GpuMiLevel;
@@ -75,6 +75,10 @@ const SCALAR_STAGING_BYTES: u64 = 256;
 /// Storage buffers `k_cc_deriv` binds: the five split window-sum planes, the fixed and moving
 /// images and the derivative field.
 const CC_DERIV_STORAGE_BUFFERS: u32 = 8;
+/// Most slices of the window-sum planes of the CC metric: the grid is worked through in slabs of
+/// this many slices along z, the margins of the window included, so that the planes do not grow
+/// with the number of slices.
+pub(crate) const CC_SLAB_SLICES: u32 = 64;
 const REFERENCE_SAMPLES: usize = 1 << 18;
 const REFERENCE_SHARE: usize = 16;
 const REFERENCE_NEGLIGIBLE: f32 = 1.0 / 1024.0;
@@ -144,7 +148,7 @@ impl GpuImage {
     /// ([`WgpuBackend::context`]).
     ///
     /// The image keeps ownership. A buffer the backend allocated returns to the backend's pool
-    /// when the image is dropped and is then reused for other data, so a clone of it must not be
+    /// when the image is dropped and is then reused for other data, or destroyed, so a clone of it must not be
     /// used after the image is gone, nor passed to [`WgpuBackend::image_from_buffer`] or
     /// [`WgpuBackend::field_from_buffer`]. Submit the kernels on the backend's queue
     /// (`backend.context().queue`) so that they run in order with the backend's own operations.
@@ -183,7 +187,7 @@ impl GpuField {
     /// ([`WgpuBackend::context`]).
     ///
     /// The field keeps ownership. A buffer the backend allocated returns to the backend's pool
-    /// when the field is dropped and is then reused for other data, so a clone of it must not be
+    /// when the field is dropped and is then reused for other data, or destroyed, so a clone of it must not be
     /// used after the field is gone, nor passed to [`WgpuBackend::image_from_buffer`] or
     /// [`WgpuBackend::field_from_buffer`]. Submit the kernels on the backend's queue
     /// (`backend.context().queue`) so that they run in order with the backend's own operations.
@@ -193,7 +197,7 @@ impl GpuField {
 }
 
 struct TapSet {
-    buf: wgpu::Buffer,
+    buf: OwnedBuffer,
     offset: [u32; 3],
     radius: [u32; 3],
 }
@@ -201,7 +205,7 @@ struct TapSet {
 type TapKey = (u64, [usize; 3]);
 
 struct Ring {
-    buf: wgpu::Buffer,
+    buf: OwnedBuffer,
     next: AtomicU64,
     stride: u64,
 }
@@ -297,10 +301,11 @@ pub struct WgpuBackend {
     uploads: AtomicU64,
     submits: AtomicU64,
     selftest: Mutex<SelfTestRecord>,
-    scalar_staging: Mutex<Option<wgpu::Buffer>>,
-    partial_staging: Mutex<Option<wgpu::Buffer>>,
+    scalar_staging: Mutex<Option<OwnedBuffer>>,
+    partial_staging: Mutex<Option<OwnedBuffer>>,
     trimmed_for: Mutex<Option<Grid>>,
     invert_indirect_min_groups: AtomicU32,
+    cc_slab_slices: AtomicU32,
     mi_dense_failure: Option<String>,
 }
 
@@ -445,16 +450,15 @@ impl WgpuBackend {
         let mi_kernels = mi::MiKernels::new(&ctx).await?;
         let alignment = u64::from(ctx.device.limits().min_uniform_buffer_offset_alignment);
         let stride = SLOT_BYTES.max(alignment);
-        let ring_buf = ctx
-            .scoped_async("uniform ring", stride * RING_SLOTS, || {
-                ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("fastwarp-gpu uniform ring"),
-                    size: stride * RING_SLOTS,
-                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            })
-            .await?;
+        let ring_buf = OwnedBuffer(
+            create_buffer(
+                &ctx,
+                "uniform ring",
+                stride * RING_SLOTS,
+                wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            )
+            .await?,
+        );
         let max_groups = ctx.device.limits().max_compute_workgroups_per_dimension;
         let scalar_staging = ctx.staging_buffer_async(SCALAR_STAGING_BYTES).await?;
         let mut backend = WgpuBackend {
@@ -475,10 +479,11 @@ impl WgpuBackend {
             uploads: AtomicU64::new(0),
             submits: AtomicU64::new(0),
             selftest: Mutex::new(SelfTestRecord::default()),
-            scalar_staging: Mutex::new(Some(scalar_staging)),
+            scalar_staging: Mutex::new(Some(OwnedBuffer(scalar_staging))),
             partial_staging: Mutex::new(None),
             trimmed_for: Mutex::new(None),
             invert_indirect_min_groups: AtomicU32::new(INVERT_INDIRECT_MIN_GROUPS),
+            cc_slab_slices: AtomicU32::new(CC_SLAB_SLICES),
             mi_dense_failure: None,
         };
         backend.run_selftest().await?;
@@ -737,6 +742,14 @@ impl WgpuBackend {
         self.invert_indirect_min_groups.load(Ordering::Relaxed)
     }
 
+    /// Largest number of slices of a slab of the CC metric; `u32::MAX` evaluates the whole grid at
+    /// once, which the slabs must match bit for bit.
+    #[doc(hidden)]
+    pub fn set_cc_slab_slices(&self, slices: u32) {
+        self.cc_slab_slices
+            .store(slices.max(CC_SLAB_SLICES), Ordering::Relaxed);
+    }
+
     #[doc(hidden)]
     pub fn set_invert_indirect_min_groups(&self, groups: u32) {
         self.invert_indirect_min_groups
@@ -987,7 +1000,8 @@ impl WgpuBackend {
     /// other wrapped image or field holds it.
     ///
     /// The image takes ownership of the buffer. It never enters the backend's pool: dropping the
-    /// image drops this handle, and wgpu frees the memory once the caller's clones are gone too.
+    /// image drops this handle and does not destroy the buffer. Natively wgpu frees the memory once
+    /// the caller's clones are gone too; in a browser only `wgpu::Buffer::destroy` frees it at once.
     /// [`Self::allocated_bytes`], [`Self::peak_allocated_bytes`] and the capacity plans
     /// ([`crate::capacity`]) do not count it, so the caller budgets for it. Results the backend
     /// computes from the image are new pooled buffers. The CC metric subtracts no background value
@@ -1023,7 +1037,7 @@ impl WgpuBackend {
     /// which never enters the backend's pool and which the memory figures and capacity plans do
     /// not count. Operations that work in place ([`Backend::scale`], [`Backend::axpy`]) write
     /// into it. Operations that take a field by value ([`Backend::smooth_field`],
-    /// [`Backend::invert`], [`Backend::invert_pair`]) may write into it and return it, or return
+    /// [`Backend::compose_into`], [`Backend::invert`], [`Backend::invert_pair`]) may write into it and return it, or return
     /// a pooled buffer and drop it. Results computed from a borrowed field are pooled buffers.
     pub fn field_from_buffer(&self, buffer: wgpu::Buffer, grid: &Grid) -> RegResult<GpuField> {
         block_reg(
@@ -1145,7 +1159,7 @@ impl WgpuBackend {
         values.map_err(gerr)
     }
 
-    async fn take_scalar_staging(&self) -> RegResult<wgpu::Buffer> {
+    async fn take_scalar_staging(&self) -> RegResult<OwnedBuffer> {
         let taken = self
             .scalar_staging
             .lock()
@@ -1157,11 +1171,12 @@ impl WgpuBackend {
                 .ctx
                 .staging_buffer_async(SCALAR_STAGING_BYTES)
                 .await
+                .map(OwnedBuffer)
                 .map_err(gerr),
         }
     }
 
-    fn put_scalar_staging(&self, buffer: wgpu::Buffer) {
+    fn put_scalar_staging(&self, buffer: OwnedBuffer) {
         *self
             .scalar_staging
             .lock()
@@ -1189,7 +1204,7 @@ impl WgpuBackend {
             .take();
         let buf = match taken {
             Some(b) if b.size() >= len => b,
-            _ => self.ctx.staging_buffer_async(len).await.map_err(gerr)?,
+            _ => OwnedBuffer(self.ctx.staging_buffer_async(len).await.map_err(gerr)?),
         };
         let values = self.read_sources_staged(sources, len, &buf).await;
         *self
@@ -1251,18 +1266,16 @@ impl WgpuBackend {
             all.extend(taps.iter().map(|t| *t as f32));
         }
         let bytes = (all.len() * 4) as u64;
-        let buf = self
-            .ctx
-            .scoped_async("gaussian taps", bytes, || {
-                self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
-                    label: Some("gaussian taps"),
-                    size: bytes,
-                    usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-                    mapped_at_creation: false,
-                })
-            })
+        let buf = OwnedBuffer(
+            create_buffer(
+                &self.ctx,
+                "gaussian taps",
+                bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            )
             .await
-            .map_err(gerr)?;
+            .map_err(gerr)?,
+        );
         self.ctx
             .queue
             .write_buffer(&buf, 0, bytemuck::cast_slice(&all));
@@ -1363,21 +1376,9 @@ impl WgpuBackend {
         self.check_cc(radius)?;
         let grid = fixed.grid;
         let n = grid.num_voxels();
-        let plane_bytes = n as u64 * 4;
-        let planes = [
-            self.acquire("cc plane a", plane_bytes).await?,
-            self.acquire("cc plane b", plane_bytes).await?,
-            self.acquire("cc plane aa", plane_bytes).await?,
-            self.acquire("cc plane bb", plane_bytes).await?,
-            self.acquire("cc plane ab", plane_bytes).await?,
-        ];
-        let sums = [
-            self.acquire("cc sum a", plane_bytes).await?,
-            self.acquire("cc sum b", plane_bytes).await?,
-            self.acquire("cc sum aa", plane_bytes).await?,
-            self.acquire("cc sum bb", plane_bytes).await?,
-            self.acquire("cc sum ab", plane_bytes).await?,
-        ];
+        let slab_slices = self.cc_slab_slices.load(Ordering::Relaxed);
+        let slabs = cc_slabs(grid.size()[2] as u32, radius as u32, slab_slices);
+        let planes = self.cc_plane_buffers(&grid, 6, slab_slices).await?;
         let directions = if swapped { 2 } else { 1 };
         let g3 = self.groups_3d(&grid);
         let count = g3[0] * g3[1] * g3[2];
@@ -1408,83 +1409,87 @@ impl WgpuBackend {
         } else {
             "cc_value_derivative"
         };
+        let [nx, ny, _, _] = dims4(&grid);
+        let slice = nx * ny;
         self.run_pass(label, |pass| {
-            self.launch(
-                pass,
-                &self.kernels.cc_planes,
-                &[
-                    fixed.buf.buffer(),
-                    moving.buf.buffer(),
-                    planes[0].buffer(),
-                    planes[1].buffer(),
-                    planes[2].buffer(),
-                    planes[3].buffer(),
-                    planes[4].buffer(),
-                ],
-                &CcPlanesU {
-                    n: n as u32,
-                    shift: [fixed.reference, moving.reference],
-                    pad: 0,
-                },
-                self.groups_1d(n as u64)?,
-            )?;
-            for p in 0..5 {
-                self.box_pass(pass, planes[p].buffer(), sums[p].buffer(), &grid, 0, r)?;
-            }
-            for p in 0..5 {
-                self.box_pass(pass, sums[p].buffer(), planes[p].buffer(), &grid, 1, r)?;
-            }
-            for p in 0..5 {
-                self.box_pass(pass, planes[p].buffer(), sums[p].buffer(), &grid, 2, r)?;
-            }
-            for (d, out) in outs.iter().enumerate() {
-                let order = if d == 0 {
-                    [0, 1, 2, 3, 4]
-                } else {
-                    [1, 0, 3, 2, 4]
-                };
-                let (src_fixed, src_moving) = if d == 0 {
-                    (fixed.buf.buffer(), moving.buf.buffer())
-                } else {
-                    (moving.buf.buffer(), fixed.buf.buffer())
-                };
-                let shifted = CcFinalU {
-                    shift: shifts[d],
+            for slab in &slabs {
+                let size = [nx, ny, slab.depth];
+                let voxels = slice * slab.depth;
+                self.launch(
+                    pass,
+                    &self.kernels.cc_planes,
+                    &[
+                        fixed.buf.buffer(),
+                        moving.buf.buffer(),
+                        planes[0].buffer(),
+                        planes[1].buffer(),
+                        planes[2].buffer(),
+                        planes[3].buffer(),
+                        planes[4].buffer(),
+                    ],
+                    &CcPlanesU {
+                        n: voxels,
+                        shift: [fixed.reference, moving.reference],
+                        first: slice * (slab.first_z - slab.lead_z),
+                    },
+                    self.groups_1d(u64::from(voxels))?,
+                )?;
+                let (sums, _) = self.cc_window_sums(pass, &planes, size, r)?;
+                let groups = [g3[0], g3[1], slab.slices.div_ceil(4)];
+                let slab_uniform = CcFinalU {
+                    first_z: slab.first_z,
+                    lead_z: slab.lead_z,
                     ..uniform
                 };
-                self.launch(
-                    pass,
-                    &self.kernels.cc_deriv,
-                    &[
-                        sums[order[0]].buffer(),
-                        sums[order[1]].buffer(),
-                        sums[order[2]].buffer(),
-                        sums[order[3]].buffer(),
-                        sums[order[4]].buffer(),
-                        src_fixed,
-                        src_moving,
-                        out.buffer(),
-                    ],
-                    &shifted,
-                    g3,
-                )?;
-                self.launch(
-                    pass,
-                    &self.kernels.cc_value,
-                    &[
-                        sums[order[0]].buffer(),
-                        sums[order[1]].buffer(),
-                        sums[order[2]].buffer(),
-                        sums[order[3]].buffer(),
-                        sums[order[4]].buffer(),
-                        parts.buffer(),
-                    ],
-                    &CcFinalU {
-                        part_base: d as u32 * count,
-                        ..uniform
-                    },
-                    g3,
-                )?;
+                let first_group = slab.first_z / 4 * g3[0] * g3[1];
+                for (d, out) in outs.iter().enumerate() {
+                    let order = if d == 0 {
+                        [0, 1, 2, 3, 4]
+                    } else {
+                        [1, 0, 3, 2, 4]
+                    };
+                    let (src_fixed, src_moving) = if d == 0 {
+                        (fixed.buf.buffer(), moving.buf.buffer())
+                    } else {
+                        (moving.buf.buffer(), fixed.buf.buffer())
+                    };
+                    self.launch(
+                        pass,
+                        &self.kernels.cc_deriv,
+                        &[
+                            sums[order[0]],
+                            sums[order[1]],
+                            sums[order[2]],
+                            sums[order[3]],
+                            sums[order[4]],
+                            src_fixed,
+                            src_moving,
+                            out.buffer(),
+                        ],
+                        &CcFinalU {
+                            shift: shifts[d],
+                            ..slab_uniform
+                        },
+                        groups,
+                    )?;
+                    self.launch(
+                        pass,
+                        &self.kernels.cc_value,
+                        &[
+                            sums[order[0]],
+                            sums[order[1]],
+                            sums[order[2]],
+                            sums[order[3]],
+                            sums[order[4]],
+                            parts.buffer(),
+                        ],
+                        &CcFinalU {
+                            part_base: d as u32 * count + first_group,
+                            ..slab_uniform
+                        },
+                        groups,
+                    )?;
+                }
             }
             if let Some((part, scalars)) = &reduction {
                 for (out, scalar) in outs.iter().zip(scalars) {
@@ -1519,6 +1524,44 @@ impl WgpuBackend {
         Ok((evaluations, norms))
     }
 
+    async fn cc_plane_buffers(
+        &self,
+        grid: &Grid,
+        count: usize,
+        slab_slices: u32,
+    ) -> RegResult<Vec<PoolBuf>> {
+        let [nx, ny, nz] = grid.size();
+        let bytes = (nx * ny * nz.min(slab_slices as usize)) as u64 * 4;
+        let mut planes = Vec::with_capacity(count);
+        for _ in 0..count {
+            planes.push(self.acquire("cc plane", bytes).await?);
+        }
+        Ok(planes)
+    }
+
+    /// Box-sums the five planes `planes[0..5]` of a slab along x, y and z through the spare buffer
+    /// `planes[5]`. Each finished sum stays in the buffer that was spare, and the plane it came from
+    /// becomes the next spare one. Returns the five sums and the buffer that is spare at the end.
+    fn cc_window_sums<'a>(
+        &self,
+        pass: &mut wgpu::ComputePass<'_>,
+        planes: &'a [PoolBuf],
+        size: [u32; 3],
+        radius: u32,
+    ) -> RegResult<([&'a wgpu::Buffer; 5], &'a wgpu::Buffer)> {
+        let mut spare = planes[5].buffer();
+        let mut sums = [spare; 5];
+        for (sum, plane) in sums.iter_mut().zip(planes) {
+            let plane = plane.buffer();
+            self.box_pass(pass, plane, spare, size, 0, 0, radius)?;
+            self.box_pass(pass, spare, plane, size, 0, 1, radius)?;
+            self.box_pass(pass, plane, spare, size, 0, 2, radius)?;
+            *sum = spare;
+            spare = plane;
+        }
+        Ok((sums, spare))
+    }
+
     fn check_cc(&self, radius: usize) -> RegResult<()> {
         if radius == 0 || radius > BOX_RADIUS_MAX as usize {
             return Err(bad(format!(
@@ -1536,8 +1579,8 @@ impl WgpuBackend {
     }
 
     /// [`Backend::cc_value_derivative_pair_masked`], both directions from one set of window sums.
-    /// The five planes are zeroed outside `valid`, and `valid` itself is box-summed as a sixth
-    /// plane (the number of valid voxels in each window). `k_cc_stats_masked` turns the sums
+    /// The five planes are zeroed outside `valid`, and `valid` itself is box-summed as well
+    ///  (the number of valid voxels in each window). `k_cc_stats_masked` turns the sums
     /// into the per-voxel means and centred moments in place (zero moments where the centre is
     /// not valid), so the masked derivative kernel binds as many storage buffers as the unmasked
     /// one. The value kernel also counts the valid voxels of each workgroup, read back with the
@@ -1554,24 +1597,9 @@ impl WgpuBackend {
         self.require_same_grid("cc mask", &fixed.grid, &valid.grid)?;
         self.check_cc(radius)?;
         let grid = fixed.grid;
-        let n = grid.num_voxels();
-        let plane_bytes = n as u64 * 4;
-        let planes = [
-            self.acquire("cc plane a", plane_bytes).await?,
-            self.acquire("cc plane b", plane_bytes).await?,
-            self.acquire("cc plane aa", plane_bytes).await?,
-            self.acquire("cc plane bb", plane_bytes).await?,
-            self.acquire("cc plane ab", plane_bytes).await?,
-            self.acquire("cc plane count", plane_bytes).await?,
-        ];
-        let sums = [
-            self.acquire("cc sum a", plane_bytes).await?,
-            self.acquire("cc sum b", plane_bytes).await?,
-            self.acquire("cc sum aa", plane_bytes).await?,
-            self.acquire("cc sum bb", plane_bytes).await?,
-            self.acquire("cc sum ab", plane_bytes).await?,
-            self.acquire("cc sum count", plane_bytes).await?,
-        ];
+        let slab_slices = self.cc_slab_slices.load(Ordering::Relaxed);
+        let slabs = cc_slabs(grid.size()[2] as u32, radius as u32, slab_slices);
+        let planes = self.cc_plane_buffers(&grid, 7, slab_slices).await?;
         let g3 = self.groups_3d(&grid);
         let count = g3[0] * g3[1] * g3[2];
         let outs = [
@@ -1594,110 +1622,115 @@ impl WgpuBackend {
         };
         let r = radius as u32;
         let uniform = cc_uniform(&grid, r)?;
-        let elementwise = CcPlanesU {
-            n: n as u32,
-            shift: [fixed.reference, moving.reference],
-            pad: 0,
-        };
         let shifts = [
             [fixed.reference, moving.reference],
             [moving.reference, fixed.reference],
         ];
-        let groups = self.groups_1d(n as u64)?;
+        let [nx, ny, _, _] = dims4(&grid);
+        let slice = nx * ny;
         self.run_pass("cc_value_derivative_pair_masked", |pass| {
-            self.launch(
-                pass,
-                &self.kernels.cc_planes_masked,
-                &[
-                    fixed.buf.buffer(),
-                    moving.buf.buffer(),
-                    valid.buf.buffer(),
-                    planes[0].buffer(),
-                    planes[1].buffer(),
-                    planes[2].buffer(),
-                    planes[3].buffer(),
-                    planes[4].buffer(),
-                ],
-                &elementwise,
-                groups,
-            )?;
-            for (p, sum) in sums.iter().enumerate() {
-                let src = if p == 5 {
-                    valid.buf.buffer()
-                } else {
-                    planes[p].buffer()
+            for slab in &slabs {
+                let size = [nx, ny, slab.depth];
+                let voxels = slice * slab.depth;
+                let first = slice * (slab.first_z - slab.lead_z);
+                let elementwise = CcPlanesU {
+                    n: voxels,
+                    shift: [fixed.reference, moving.reference],
+                    first,
                 };
-                self.box_pass(pass, src, sum.buffer(), &grid, 0, r)?;
-            }
-            for (sum, plane) in sums.iter().zip(&planes) {
-                self.box_pass(pass, sum.buffer(), plane.buffer(), &grid, 1, r)?;
-            }
-            for (plane, sum) in planes.iter().zip(&sums) {
-                self.box_pass(pass, plane.buffer(), sum.buffer(), &grid, 2, r)?;
-            }
-            self.launch(
-                pass,
-                &self.kernels.cc_stats_masked,
-                &[
-                    sums[0].buffer(),
-                    sums[1].buffer(),
-                    sums[2].buffer(),
-                    sums[3].buffer(),
-                    sums[4].buffer(),
-                    sums[5].buffer(),
-                    valid.buf.buffer(),
-                ],
-                &elementwise,
-                groups,
-            )?;
-            for (d, out) in outs.iter().enumerate() {
-                let order = if d == 0 {
-                    [0, 1, 2, 3, 4]
-                } else {
-                    [1, 0, 3, 2, 4]
-                };
-                let (src_fixed, src_moving) = if d == 0 {
-                    (fixed.buf.buffer(), moving.buf.buffer())
-                } else {
-                    (moving.buf.buffer(), fixed.buf.buffer())
-                };
-                let shifted = CcFinalU {
-                    shift: shifts[d],
+                let elementwise_groups = self.groups_1d(u64::from(voxels))?;
+                self.launch(
+                    pass,
+                    &self.kernels.cc_planes_masked,
+                    &[
+                        fixed.buf.buffer(),
+                        moving.buf.buffer(),
+                        valid.buf.buffer(),
+                        planes[0].buffer(),
+                        planes[1].buffer(),
+                        planes[2].buffer(),
+                        planes[3].buffer(),
+                        planes[4].buffer(),
+                    ],
+                    &elementwise,
+                    elementwise_groups,
+                )?;
+                let (sums, counts) = self.cc_window_sums(pass, &planes, size, r)?;
+                let spare = planes[6].buffer();
+                self.box_pass(pass, valid.buf.buffer(), counts, size, first, 0, r)?;
+                self.box_pass(pass, counts, spare, size, 0, 1, r)?;
+                self.box_pass(pass, spare, counts, size, 0, 2, r)?;
+                self.launch(
+                    pass,
+                    &self.kernels.cc_stats_masked,
+                    &[
+                        sums[0],
+                        sums[1],
+                        sums[2],
+                        sums[3],
+                        sums[4],
+                        counts,
+                        valid.buf.buffer(),
+                    ],
+                    &elementwise,
+                    elementwise_groups,
+                )?;
+                let groups = [g3[0], g3[1], slab.slices.div_ceil(4)];
+                let first_group = slab.first_z / 4 * g3[0] * g3[1];
+                let slab_uniform = CcFinalU {
+                    first_z: slab.first_z,
+                    lead_z: slab.lead_z,
+                    count_base: first_group,
                     ..uniform
                 };
-                self.launch(
-                    pass,
-                    &self.kernels.cc_deriv_masked,
-                    &[
-                        sums[order[0]].buffer(),
-                        sums[order[1]].buffer(),
-                        sums[order[2]].buffer(),
-                        sums[order[3]].buffer(),
-                        sums[order[4]].buffer(),
-                        src_fixed,
-                        src_moving,
-                        out.buffer(),
-                    ],
-                    &shifted,
-                    g3,
-                )?;
-                self.launch(
-                    pass,
-                    &self.kernels.cc_value_masked,
-                    &[
-                        sums[order[2]].buffer(),
-                        sums[order[3]].buffer(),
-                        sums[order[4]].buffer(),
-                        valid.buf.buffer(),
-                        parts.buffer(),
-                        valid_parts.buffer(),
-                    ],
-                    &CcFinalU {
-                        part_base: d as u32 * count,
-                        ..uniform
-                    },
-                    g3,
-                )?;
+                for (d, out) in outs.iter().enumerate() {
+                    let order = if d == 0 {
+                        [0, 1, 2, 3, 4]
+                    } else {
+                        [1, 0, 3, 2, 4]
+                    };
+                    let (src_fixed, src_moving) = if d == 0 {
+                        (fixed.buf.buffer(), moving.buf.buffer())
+                    } else {
+                        (moving.buf.buffer(), fixed.buf.buffer())
+                    };
+                    self.launch(
+                        pass,
+                        &self.kernels.cc_deriv_masked,
+                        &[
+                            sums[order[0]],
+                            sums[order[1]],
+                            sums[order[2]],
+                            sums[order[3]],
+                            sums[order[4]],
+                            src_fixed,
+                            src_moving,
+                            out.buffer(),
+                        ],
+                        &CcFinalU {
+                            shift: shifts[d],
+                            ..slab_uniform
+                        },
+                        groups,
+                    )?;
+                    self.launch(
+                        pass,
+                        &self.kernels.cc_value_masked,
+                        &[
+                            sums[order[2]],
+                            sums[order[3]],
+                            sums[order[4]],
+                            valid.buf.buffer(),
+                            parts.buffer(),
+                            valid_parts.buffer(),
+                        ],
+                        &CcFinalU {
+                            part_base: d as u32 * count + first_group,
+                            ..slab_uniform
+                        },
+                        groups,
+                    )?;
+                }
             }
             if let Some((part, scalars)) = &reduction {
                 for (out, scalar) in outs.iter().zip(scalars) {
@@ -1754,7 +1787,9 @@ impl WgpuBackend {
         if variance <= 0.0 {
             return self.copy_field(field).await;
         }
-        self.smooth_with(field, variance, false).await
+        let out = self.copy_field(field).await?;
+        self.smooth_in_place(&out, variance, false).await?;
+        Ok(out)
     }
 
     /// Whether the Gaussian of `variance` on `size` runs on the tiled kernels on every axis.
@@ -1764,19 +1799,16 @@ impl WgpuBackend {
         Ok(taps.radius.iter().all(|r| *r <= BOX_RADIUS_MAX))
     }
 
-    async fn smooth_with(
-        &self,
-        field: &GpuField,
-        variance: f64,
-        tiled: bool,
-    ) -> RegResult<GpuField> {
+    /// Smooths `field` in place, one component after the other through two scratch images, so that
+    /// no second field is allocated.
+    async fn smooth_in_place(&self, field: &GpuField, variance: f64, tiled: bool) -> RegResult<()> {
         let grid = field.grid;
         let size = grid.size();
         let taps = self.tap_set(variance, size).await?;
-        let n = grid.num_voxels();
-        let t1 = self.field_buffer(&grid).await?;
-        let t2 = self.field_buffer(&grid).await?;
-        let out = self.field_buffer(&grid).await?;
+        let scratch = [
+            self.image_buffer(&grid).await?,
+            self.image_buffer(&grid).await?,
+        ];
         let w1 = if variance < 0.5 {
             1.0 - variance / 0.5
         } else {
@@ -1785,70 +1817,79 @@ impl WgpuBackend {
         let w2 = 1.0 - w1;
         let strides = [1u32, size[0] as u32, (size[0] * size[1]) as u32];
         let other_strides = [0u32, (size[0] * size[1]) as u32, size[0] as u32];
-        let [nx, ny, nz] = [size[0] as u32, size[1] as u32, size[2] as u32];
+        let dims = dims4(&grid);
+        let [nx, ny, nz, n] = dims;
         let gather_groups = [nx.div_ceil(32), ny.div_ceil(4), nz.div_ceil(2)];
-        let dims = [nx, ny, nz, n as u32];
-        self.run_pass("smooth_field", |pass| {
-            for axis in 0..3 {
-                let (src, dst) = match axis {
-                    0 => (field.buf.buffer(), t1.buffer()),
-                    1 => (t1.buffer(), t2.buffer()),
-                    _ => (t2.buffer(), out.buffer()),
-                };
-                let uniform = GaussU {
-                    dims,
-                    axis: axis as u32,
-                    len: size[axis] as u32,
-                    stride: strides[axis],
-                    radius: taps.radius[axis],
-                    tap_off: taps.offset[axis],
-                    fin: u32::from(axis == 2),
-                    other_stride: other_strides[axis],
-                    pad: 0,
-                    w1: w1 as f32,
-                    w2: w2 as f32,
-                    pad_f: [0.0; 2],
-                };
-                let buffers = [src, &taps.buf, dst, field.buf.buffer()];
-                if !tiled || taps.radius[axis] > BOX_RADIUS_MAX {
-                    self.launch(pass, &self.kernels.gauss, &buffers, &uniform, gather_groups)?;
-                } else if axis == 0 {
-                    self.launch(
-                        pass,
-                        &self.kernels.gauss_x,
-                        &buffers,
-                        &uniform,
-                        [nx.div_ceil(256), ny, nz],
-                    )?;
-                } else {
-                    let (segments, lines) = if axis == 1 { (ny, nz) } else { (nz, ny) };
-                    self.launch(
-                        pass,
-                        &self.kernels.gauss_yz,
-                        &buffers,
-                        &uniform,
-                        [nx.div_ceil(32), segments.div_ceil(32), lines],
-                    )?;
+        let plane_bytes = u64::from(n) * 4;
+        self.run_encoder("smooth_field", |enc| {
+            for component in 0..3u32 {
+                let base = component * n;
+                let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor {
+                    label: Some("smooth_field"),
+                    timestamp_writes: None,
+                });
+                for axis in 0..3 {
+                    let (src, src_base, dst) = match axis {
+                        0 => (field.buf.buffer(), base, scratch[0].buffer()),
+                        1 => (scratch[0].buffer(), 0, scratch[1].buffer()),
+                        _ => (scratch[1].buffer(), 0, scratch[0].buffer()),
+                    };
+                    let uniform = GaussU {
+                        dims,
+                        axis: axis as u32,
+                        len: size[axis] as u32,
+                        stride: strides[axis],
+                        radius: taps.radius[axis],
+                        tap_off: taps.offset[axis],
+                        fin: u32::from(axis == 2),
+                        other_stride: other_strides[axis],
+                        src_base,
+                        w1: w1 as f32,
+                        w2: w2 as f32,
+                        orig_base: base,
+                        pad: 0,
+                    };
+                    let buffers = [src, &taps.buf, dst, field.buf.buffer()];
+                    let (pipeline, groups) = if !tiled || taps.radius[axis] > BOX_RADIUS_MAX {
+                        (&self.kernels.gauss, gather_groups)
+                    } else if axis == 0 {
+                        (&self.kernels.gauss_x, [nx.div_ceil(256), ny, nz])
+                    } else {
+                        let (segments, lines) = if axis == 1 { (ny, nz) } else { (nz, ny) };
+                        (
+                            &self.kernels.gauss_yz,
+                            [nx.div_ceil(32), segments.div_ceil(32), lines],
+                        )
+                    };
+                    self.launch(&mut pass, pipeline, &buffers, &uniform, groups)?;
                 }
+                drop(pass);
+                enc.copy_buffer_to_buffer(
+                    scratch[0].buffer(),
+                    0,
+                    field.buf.buffer(),
+                    u64::from(base) * 4,
+                    plane_bytes,
+                );
             }
             Ok(())
         })
-        .await?;
-        Ok(GpuField { buf: out, grid })
+        .await
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn box_pass(
         &self,
         pass: &mut wgpu::ComputePass<'_>,
         src: &wgpu::Buffer,
         dst: &wgpu::Buffer,
-        grid: &Grid,
+        size: [u32; 3],
+        src_base: u32,
         axis: usize,
         radius: u32,
     ) -> RegResult<()> {
-        let [nx, ny, nz] = grid.size();
-        let (nxu, nyu, nzu) = (nx as u32, ny as u32, nz as u32);
-        let n = grid.num_voxels() as u32;
+        let [nxu, nyu, nzu] = size;
+        let n = nxu * nyu * nzu;
         let (axis_len, axis_stride, other_stride) = match axis {
             0 => (nxu, 1, 0),
             1 => (nyu, nxu, nxu * nyu),
@@ -1864,7 +1905,8 @@ impl WgpuBackend {
             other_stride,
             radius,
             planes: 1,
-            pad: [0; 3],
+            src_base,
+            pad: [0; 2],
         };
         match axis {
             0 => self.launch(
@@ -2295,7 +2337,8 @@ impl Backend for WgpuBackend {
         if variance <= 0.0 {
             return Ok(field);
         }
-        self.smooth_with(&field, variance, true).await
+        self.smooth_in_place(&field, variance, true).await?;
+        Ok(field)
     }
 
     async fn max_scaled_norm(&self, field: &GpuField) -> RegResult<f64> {
@@ -2384,11 +2427,7 @@ impl Backend for WgpuBackend {
         self.require_same_grid("compose", &displacement.grid, &warping.grid)?;
         let grid = warping.grid;
         let out = self.field_buffer(&grid).await?;
-        let ifo = index_from_offset(&grid)?;
-        let uniform = ComposeU {
-            dims: dims4(&grid),
-            l: [row4(&ifo, 0, 0.0), row4(&ifo, 1, 0.0), row4(&ifo, 2, 0.0)],
-        };
+        let uniform = compose_uniform(&grid)?;
         self.run_pass("compose", |pass| {
             self.launch(
                 pass,
@@ -2404,6 +2443,27 @@ impl Backend for WgpuBackend {
         })
         .await?;
         Ok(GpuField { buf: out, grid })
+    }
+
+    async fn compose_into(
+        &self,
+        displacement: &GpuField,
+        warping: GpuField,
+    ) -> RegResult<GpuField> {
+        self.require_same_grid("compose_into", &displacement.grid, &warping.grid)?;
+        let grid = warping.grid;
+        let uniform = compose_uniform(&grid)?;
+        self.run_pass("compose_into", |pass| {
+            self.launch(
+                pass,
+                &self.kernels.compose_into,
+                &[displacement.buf.buffer(), warping.buf.buffer()],
+                &uniform,
+                self.groups_3d(&grid),
+            )
+        })
+        .await?;
+        Ok(warping)
     }
 
     async fn invert(
@@ -2490,12 +2550,12 @@ impl WgpuBackend {
             .acquire("invert partials", u64::from(count) * 8)
             .await?;
         let state = self.acquire("invert state", 16).await?;
-        let args = self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
+        let args = OwnedBuffer(self.ctx.device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("invert dispatch"),
             size: 24,
             usage: wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::INDIRECT,
             mapped_at_creation: false,
-        });
+        }));
         if g3.iter().any(|g| *g > self.max_groups) {
             return Err(bad(format!(
                 "dispatch {g3:?} exceeds max_compute_workgroups_per_dimension {}",
@@ -2621,6 +2681,10 @@ fn cc_uniform(grid: &Grid, radius: u32) -> RegResult<CcFinalU> {
         shift: [0.0; 2],
         o: offsets,
         sp: spacing4(grid),
+        first_z: 0,
+        lead_z: 0,
+        count_base: 0,
+        pad: 0,
     })
 }
 
@@ -2655,6 +2719,50 @@ fn intensity_reference(data: &[f32]) -> f32 {
     }
 }
 
+/// A slab of the CC metric: the slices `first_z..first_z + slices` are evaluated from window sums
+/// over the `depth` slices from `first_z - lead_z` on. `first_z` is a multiple of the workgroup
+/// size along z, so the value partials are those of a dispatch over the whole grid.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct CcSlab {
+    first_z: u32,
+    slices: u32,
+    lead_z: u32,
+    depth: u32,
+}
+
+fn cc_slabs(nz: u32, radius: u32, slab_slices: u32) -> Vec<CcSlab> {
+    if nz <= slab_slices {
+        return vec![CcSlab {
+            first_z: 0,
+            slices: nz,
+            lead_z: 0,
+            depth: nz,
+        }];
+    }
+    let step = (slab_slices - 2 * radius) / 4 * 4;
+    (0..nz)
+        .step_by(step as usize)
+        .map(|first_z| {
+            let slices = step.min(nz - first_z);
+            let lead_z = radius.min(first_z);
+            CcSlab {
+                first_z,
+                slices,
+                lead_z,
+                depth: (first_z + slices + radius).min(nz) + lead_z - first_z,
+            }
+        })
+        .collect()
+}
+
+fn compose_uniform(grid: &Grid) -> RegResult<ComposeU> {
+    let ifo = index_from_offset(grid)?;
+    Ok(ComposeU {
+        dims: dims4(grid),
+        l: [row4(&ifo, 0, 0.0), row4(&ifo, 1, 0.0), row4(&ifo, 2, 0.0)],
+    })
+}
+
 fn cc_pair(mut out: Vec<MetricEvaluation<GpuField>>) -> RegResult<MetricPair<GpuField>> {
     match (out.pop(), out.pop()) {
         (Some(second), Some(first)) => Ok((first, second)),
@@ -2675,7 +2783,28 @@ fn invert_stats(words: &[u32]) -> InvertStats {
 
 #[cfg(test)]
 mod tests {
-    use super::intensity_reference;
+    use super::{cc_slabs, intensity_reference, BOX_RADIUS_MAX, CC_SLAB_SLICES};
+
+    #[test]
+    fn the_cc_slabs_cover_every_slice_once_with_their_window_margins() {
+        for radius in 1..=BOX_RADIUS_MAX {
+            for nz in 1..=300 {
+                let mut next = 0;
+                for slab in cc_slabs(nz, radius, CC_SLAB_SLICES) {
+                    assert_eq!(slab.first_z, next, "{nz} {radius}");
+                    assert_eq!(slab.first_z % 4, 0, "{nz} {radius}");
+                    assert!(slab.slices > 0 && slab.depth <= CC_SLAB_SLICES);
+                    next += slab.slices;
+                    let first = slab.first_z - slab.lead_z;
+                    assert!(first == 0 || slab.lead_z >= radius, "{nz} {radius}");
+                    let end = first + slab.depth;
+                    assert!(end == nz || end >= next + radius, "{nz} {radius}");
+                    assert!(end <= nz, "{nz} {radius}");
+                }
+                assert_eq!(next, nz, "{radius}");
+            }
+        }
+    }
 
     #[test]
     fn the_reference_is_a_frequent_value_or_zero() {

@@ -137,6 +137,37 @@ fn a_field_comes_back_as_a_displacement_field_like_its_f64_download() {
 }
 
 #[test]
+fn idle_buffers_are_destroyed_when_released_and_a_wrapped_buffer_is_not() {
+    let Some(b) = backend() else { return };
+    let host = sample_field(grid());
+    let pooled = block_on(b.upload_field(&host)).unwrap();
+    let clone = pooled.buffer().clone();
+    drop(pooled);
+    assert!(b.release_idle() > 0);
+    let refused = b.field_from_buffer(clone, &grid()).err().unwrap();
+    assert!(message(refused).contains("destroyed"));
+
+    let own = new_buffer(&b, 12 * grid().num_voxels() as u64, STORAGE_USAGE);
+    drop(b.field_from_buffer(own.clone(), &grid()).unwrap());
+    b.release_idle();
+    assert!(b.field_from_buffer(own, &grid()).is_ok());
+}
+
+#[test]
+fn compose_into_matches_compose_and_writes_into_the_warping_buffer() {
+    let Some(b) = backend() else { return };
+    let displacement = block_on(b.upload_field(&sample_field(grid()))).unwrap();
+    let warping = VectorField::from_fn(grid(), |p| [0.4 * p[1], -0.3, 0.2 * p[0]]);
+    let warping = block_on(b.upload_field(&warping)).unwrap();
+    let apart = block_on(b.compose(&displacement, &warping)).unwrap();
+    let buffer = warping.buffer().clone();
+    let into = block_on(b.compose_into(&displacement, warping)).unwrap();
+    assert_eq!(into.buffer(), &buffer);
+    let down = |f: &GpuField| block_on(b.download_field(f)).unwrap();
+    assert_eq!(down(&into).data(), down(&apart).data());
+}
+
+#[test]
 fn custom_kernel_scales_a_backend_field_like_the_cpu() {
     let Some(b) = backend() else { return };
     let host = sample_field(grid());

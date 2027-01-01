@@ -7,6 +7,7 @@ use serde::Serialize;
 
 use crate::device::{block_gpu, GpuContext, WEB};
 use crate::error::{GpuError, GpuResult};
+use crate::pool::OwnedBuffer;
 
 /// How a duration was obtained.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -235,7 +236,7 @@ impl GpuContext {
         len: u64,
         read: impl FnOnce(&[u8]) -> R,
     ) -> GpuResult<R> {
-        let staging = self.staging_buffer_async(len).await?;
+        let staging = OwnedBuffer(self.staging_buffer_async(len).await?);
         let mut enc = self
             .device
             .create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -278,7 +279,7 @@ impl GpuContext {
         offset: u64,
         len: u64,
     ) -> GpuResult<Vec<u8>> {
-        let staging = self.staging_buffer_async(len).await?;
+        let staging = OwnedBuffer(self.staging_buffer_async(len).await?);
         self.read_bytes_staged_async(buffer, offset, len, &staging)
             .await
     }
